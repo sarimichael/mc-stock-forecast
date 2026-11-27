@@ -133,5 +133,6 @@ def test_backtest_gbm_vs_garch(tmp_path, fake_download, capsys):
     assert rc == 0
     out = capsys.readouterr().out
     assert "GBM, GARCH(1,1)-t" in out
+    assert "CRPS vs gbm-historical" in out and "garch-historical" in out
     summary = pd.read_csv(next((tmp_path / "out").glob("*_summary.csv")))
     assert set(summary["model"]) == {"gbm-historical", "garch-historical"}

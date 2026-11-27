@@ -147,3 +147,28 @@ def summarize(records: pd.DataFrame, step: int) -> pd.DataFrame:
             "crps": float(g["crps_rel"].mean()),
         })
     return pd.DataFrame(out).sort_values(["horizon", "model"]).reset_index(drop=True)
+
+
+def compare_crps(records: pd.DataFrame, step: int, baseline: str) -> pd.DataFrame:
+    """Paired CRPS comparison of each model against ``baseline``, per horizon.
+
+    Uses non-overlapping origins only. ``diff_pct`` is the mean CRPS
+    difference relative to the baseline's mean CRPS (negative = better than
+    baseline); ``p_value`` is a two-sided paired t-test of the difference.
+    """
+    from scipy.stats import ttest_1samp
+
+    indep = independent_subsample(records, step)
+    out = []
+    for h, g in indep.groupby("horizon"):
+        wide = g.pivot(index="origin_idx", columns="model", values="crps_rel").dropna()
+        if baseline not in wide:
+            continue
+        for m in wide.columns:
+            if m == baseline:
+                continue
+            d = wide[m] - wide[baseline]
+            p = ttest_1samp(d, 0.0).pvalue if len(d) > 1 else float("nan")
+            out.append({"model": m, "baseline": baseline, "horizon": h, "n_indep": len(d),
+                        "diff_pct": float(100 * d.mean() / wide[baseline].mean()), "p_value": float(p)})
+    return pd.DataFrame(out, columns=["model", "baseline", "horizon", "n_indep", "diff_pct", "p_value"])

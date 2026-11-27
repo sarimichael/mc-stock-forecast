@@ -27,10 +27,20 @@ splits are already folded in. A warning is raised if any one-day move looks
 like an unadjusted split, if trading days are missing, or if fewer than 250
 returns are available.
 
-Options: `--drift {historical,zero,risk_free}`, `--risk-free 0.04`,
+Options: `--model {gbm,garch}` (default gbm), `--drift {historical,zero,risk_free}`, `--risk-free 0.04`,
 `--window N` (0 = all history), `--seed`, `--asof YYYY-MM-DD` (forecast as of a
 past date; only closes strictly before it are used), `--refresh` (ignore the
 cache), `--no-plots`.
+
+## Models
+
+- **gbm**: geometric Brownian motion, constant volatility from the fit window.
+- **garch**: GARCH(1,1) with Student-t shocks (`--dist normal` for Gaussian,
+  `--asymmetric` for GJR, where drops raise volatility more than rallies).
+  Volatility starts from its current level and mean-reverts toward the
+  long-run level. Simulated daily volatility is capped at 5x the fit window's
+  sample volatility, because windows with an extreme day can fit at the
+  stationarity boundary and blow up a few paths.
 
 ## Backtest
 
@@ -41,8 +51,10 @@ mcf backtest --ticker NVDA
 Rolling-origin calibration check. Every `--step` trading days (default 5) a
 fresh model is fit on the `--window` returns ending at that close (no
 look-ahead), simulated forward, and scored against the realized price at each
-horizon. Each `--drift` variant is compared (default: all three), using the
-same random draws at every origin.
+horizon. Every combination of `--model` (default: gbm garch) and `--drift`
+(default: historical) is compared, using the same random draws at every
+origin. With more than one model, a paired CRPS test against the first model
+is printed.
 
 Reported per horizon and model:
 

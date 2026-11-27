@@ -125,3 +125,17 @@ def test_independent_subsample_spacing(prices):
         assert np.diff(np.sort(g["origin_idx"])).min() >= h
     s = summarize(rec, step=5).set_index("horizon")
     assert s.loc[20, "n_indep"] == pytest.approx(s.loc[20, "n"] / 4, abs=1)
+
+
+def test_compare_crps(gbm_prices):
+    from mcf.backtest import compare_crps
+
+    models = {"good": lambda: GBM(drift="zero"), "narrow": lambda: ScaledGBM(0.5, drift="zero"),
+              "same": lambda: GBM(drift="zero")}
+    rec = run_backtest(gbm_prices, models, horizons=(5, 20), window=250, step=5, n_paths=500, seed=1)
+    c = compare_crps(rec, step=5, baseline="good").set_index(["model", "horizon"])
+    assert c.loc[("narrow", 5), "diff_pct"] > 0
+    assert c.loc[("narrow", 5), "p_value"] < 0.001
+    assert c.loc[("same", 5), "diff_pct"] == 0.0  # identical model and draws
+    # 20-day comparisons use origins 20 days apart: about a quarter as many
+    assert c.loc[("narrow", 20), "n_indep"] == pytest.approx(c.loc[("narrow", 5), "n_indep"] / 4, abs=2)

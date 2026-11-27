@@ -135,6 +135,17 @@ def run_backtest_cmd(args: argparse.Namespace) -> dict:
         f"({records['origin_idx'].nunique():,} origins; tests use non-overlapping origins only)",
         "",
         format_summary(summary),
+    ]
+    comparison = None
+    if len(models) > 1:
+        baseline = next(iter(models))
+        comparison = backtest.compare_crps(records, step=args.step, baseline=baseline)
+        lines.append(f"CRPS vs {baseline} (non-overlapping origins; negative = better, paired t-test)")
+        for _, row in comparison.iterrows():
+            lines.append(f"  {row['model']:<20} h={int(row['horizon']):>3}d  {row['diff_pct']:+6.1f}%  "
+                         f"p = {row['p_value']:.3f}  (n = {int(row['n_indep'])})")
+        lines.append("")
+    lines += [
         "cov50/cov90: share of realized prices inside the 25-75 / 5-95 bands. VaR95: share of",
         "losses beyond the 95% VaR. pit_sd above 0.289 means bands too narrow. CRPS of S_T/S0.",
     ]
@@ -153,7 +164,7 @@ def run_backtest_cmd(args: argparse.Namespace) -> dict:
     lines.append("")
     lines += [f"saved {p}" for p in files]
     print("\n".join(lines))
-    return {"records": records, "summary": summary, "files": files}
+    return {"records": records, "summary": summary, "comparison": comparison, "files": files}
 
 
 def run_forecast(args: argparse.Namespace) -> dict:
