@@ -1,0 +1,149 @@
+"""Rolling-origin backtest of forecast calibration.
+
+At each origin t (a trading day), a fresh simulator is fit on the last
+``window`` daily log returns ending at the close of t, simulated forward,
+and compared with the realized closes at t + h for every horizon h. Only
+information available at the close of t is used, so the forecast for any
+later date never sees data from that date or beyond.
+
+Forecasts made from origins closer together than the horizon overlap and
+their errors are correlated. Coverage rates use every origin (they stay
+unbiased), but the formal tests (KS on PIT, Kupiec on VaR) use only a
+subsample of origins spaced at least h trading days apart.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Callable, Mapping
+
+import numpy as np
+import pandas as pd
+
+from mcf import metrics
+from mcf.simulators import Simulator
+
+PERCENTILES = metrics.DEFAULT_PERCENTILES
+VAR_LEVEL = 0.95
+
+
+def run_backtest(
+    prices: pd.Series,
+    models: Mapping[str, Callable[[], Simulator]],
+    horizons=(5, 20, 60),
+    window: int = 500,
+    step: int = 5,
+    n_paths: int = 2000,
+    seed: int = 42,
+    start: str | pd.Timestamp | None = None,
+    end: str | pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Run the backtest; one row per (model, origin, horizon) with a realized value.
+
+    ``models`` maps a name to a zero-argument factory returning an unfitted
+    simulator. Every model gets the same random stream at a given origin
+    (common random numbers), so differences between models are not noise
+    from different draws.
+    """
+    if window < 2 or step < 1 or n_paths < 1:
+        raise ValueError("window must be >= 2, step >= 1, n_paths >= 1")
+    horizons = sorted({int(h) for h in horizons})
+    if horizons[0] < 1:
+        raise ValueError("horizons must be positive")
+    H = horizons[-1]
+
+    values = prices.to_numpy(dtype=float)
+    dates = prices.index
+    logret = np.diff(np.log(values))  # logret[j] is the return ending at price j + 1
+    n = values.size
+
+    # origins: need `window` returns up to t, and at least the shortest horizon realized
+    first = window
+    last = n - 1 - horizons[0]
+    candidates = np.arange(first, last + 1)
+    if start is not None:
+        candidates = candidates[dates[candidates] >= pd.Timestamp(start)]
+    if end is not None:
+        candidates = candidates[dates[candidates] <= pd.Timestamp(end)]
+    if candidates.size:
+        candidates = candidates[(candidates - candidates[0]) % step == 0]
+    if candidates.size == 0:
+        raise ValueError("no backtest origins: history too short for this window/horizon/date range")
+
+    seeds = np.random.SeedSequence(seed).spawn(candidates.size)
+    rows = []
+    for k, t in enumerate(candidates):
+        r = logret[t - window:t]  # returns ending at or before the close of t
+        S0 = values[t]
+        h_avail = [h for h in horizons if t + h < n]
+        for name, factory in models.items():
+            model = factory().fit(r)
+            rng = np.random.default_rng(seeds[k])
+            paths = model.simulate(S0, H, n_paths, rng)
+            for h in h_avail:
+                sim = paths[:, h]
+                realized = values[t + h]
+                q = np.percentile(sim, PERCENTILES)
+                var_loss = S0 - np.quantile(sim, 1 - VAR_LEVEL)
+                row = {
+                    "model": name,
+                    "origin_idx": int(t),
+                    "origin": dates[t],
+                    "horizon": h,
+                    "target_date": dates[t + h],
+                    "S0": S0,
+                    "realized": realized,
+                    "pit": metrics.pit(sim, realized),
+                    "crps_rel": metrics.crps_samples(sim / S0, realized / S0),
+                    "var": var_loss,
+                    "var_exceeded": bool(S0 - realized > var_loss),
+                }
+                row.update({f"p{p:g}": v for p, v in zip(PERCENTILES, q)})
+                rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def independent_subsample(records: pd.DataFrame, step: int) -> pd.DataFrame:
+    """Rows whose origins are at least ``horizon`` trading days apart (per model and horizon)."""
+    parts = []
+    for (_, h), g in records.groupby(["model", "horizon"], sort=False):
+        stride = max(1, math.ceil(h / step))
+        g = g.sort_values("origin_idx")
+        parts.append(g.iloc[::stride])
+    return pd.concat(parts) if parts else records.iloc[:0]
+
+
+def summarize(records: pd.DataFrame, step: int) -> pd.DataFrame:
+    """Calibration summary per model and horizon.
+
+    Columns: n (all origins), n_indep (non-overlapping origins used for the
+    tests), cov50 / cov90 (share of realized values inside the 25-75 / 5-95
+    bands; targets 0.50 / 0.90), pit_mean / pit_sd (targets 0.5 / 0.289;
+    sd above target means bands too narrow), ks_p (KS test of PIT
+    uniformity), var_rate (95% VaR exceedance rate; target 0.05),
+    kupiec_p, crps (mean CRPS of S_T / S0; lower is better).
+    """
+    from scipy.stats import kstest
+
+    indep = independent_subsample(records, step)
+    out = []
+    for (model, h), g in records.groupby(["model", "horizon"], sort=False):
+        gi = indep[(indep["model"] == model) & (indep["horizon"] == h)]
+        x = int(gi["var_exceeded"].sum())
+        _, kup_p = metrics.kupiec_pof(x, len(gi), 1 - VAR_LEVEL)
+        ks_p = kstest(gi["pit"], "uniform").pvalue if len(gi) >= 2 else float("nan")
+        out.append({
+            "model": model,
+            "horizon": h,
+            "n": len(g),
+            "n_indep": len(gi),
+            "cov50": float(((g["realized"] >= g["p25"]) & (g["realized"] <= g["p75"])).mean()),
+            "cov90": float(((g["realized"] >= g["p5"]) & (g["realized"] <= g["p95"])).mean()),
+            "pit_mean": float(g["pit"].mean()),
+            "pit_sd": float(g["pit"].std(ddof=1)) if len(g) > 1 else float("nan"),
+            "ks_p": float(ks_p),
+            "var_rate": float(g["var_exceeded"].mean()),
+            "kupiec_p": kup_p,
+            "crps": float(g["crps_rel"].mean()),
+        })
+    return pd.DataFrame(out).sort_values(["horizon", "model"]).reset_index(drop=True)

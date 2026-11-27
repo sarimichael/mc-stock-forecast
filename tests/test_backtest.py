@@ -1,0 +1,127 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from mcf.backtest import independent_subsample, run_backtest, summarize
+from mcf.simulators import GBM
+
+from conftest import make_prices
+
+
+@pytest.fixture(scope="module")
+def gbm_prices():
+    # true process is GBM with constant volatility: a GBM forecast should be calibrated
+    return make_prices(n=3000, start="2010-01-04", mu=0.0, sigma=0.02, seed=11)
+
+
+class ScaledGBM(GBM):
+    """GBM with volatility deliberately scaled (miscalibrated on purpose)."""
+
+    def __init__(self, scale, **kw):
+        super().__init__(**kw)
+        self.scale = scale
+
+    def fit(self, log_returns):
+        super().fit(log_returns)
+        self.sigma_ *= self.scale
+        self.log_drift_ = self.mu_ - 0.5 * self.sigma_**2
+        return self
+
+
+class SpyGBM(GBM):
+    seen = []
+
+    def fit(self, log_returns):
+        SpyGBM.seen.append(np.asarray(log_returns).copy())
+        return super().fit(log_returns)
+
+
+def test_calibrated_model_is_calibrated(gbm_prices):
+    rec = run_backtest(gbm_prices, {"gbm": lambda: GBM(drift="zero")}, horizons=(5, 20),
+                       window=250, step=5, n_paths=1000, seed=1)
+    s = summarize(rec, step=5).set_index("horizon")
+    for h in (5, 20):
+        assert s.loc[h, "cov90"] == pytest.approx(0.90, abs=0.04)
+        assert s.loc[h, "cov50"] == pytest.approx(0.50, abs=0.07)
+        assert s.loc[h, "var_rate"] == pytest.approx(0.05, abs=0.03)
+        assert s.loc[h, "pit_sd"] == pytest.approx(1 / np.sqrt(12), abs=0.03)
+    assert s.loc[5, "ks_p"] > 0.01
+
+
+def test_too_narrow_model_is_caught(gbm_prices):
+    models = {"good": lambda: GBM(drift="zero"), "narrow": lambda: ScaledGBM(0.5, drift="zero")}
+    rec = run_backtest(gbm_prices, models, horizons=(5,), window=250, step=5, n_paths=1000, seed=1)
+    s = summarize(rec, step=5).set_index("model")
+    assert s.loc["narrow", "cov90"] < 0.65
+    assert s.loc["narrow", "pit_sd"] > 0.35
+    assert s.loc["narrow", "var_rate"] > 0.15
+    assert s.loc["narrow", "kupiec_p"] < 0.001
+    assert s.loc["narrow", "crps"] > s.loc["good", "crps"]
+
+
+def test_fit_uses_only_returns_up_to_origin(prices):
+    SpyGBM.seen = []
+    rec = run_backtest(prices, {"spy": SpyGBM}, horizons=(5,), window=100, step=50, n_paths=50)
+    logp = np.log(prices.to_numpy())
+    origins = rec["origin_idx"].to_numpy()
+    assert len(SpyGBM.seen) == len(origins)
+    for t, r in zip(origins, SpyGBM.seen):
+        assert len(r) == 100
+        np.testing.assert_allclose(r, np.diff(logp[t - 100:t + 1]))  # last return ends at close t
+
+
+def test_future_prices_cannot_change_past_forecasts(prices):
+    cut = 450
+    changed = prices.copy()
+    changed.iloc[cut + 1:] *= np.exp(np.linspace(0, 1, len(prices) - cut - 1))
+    kw = dict(models={"gbm": GBM}, horizons=(5, 20), window=200, step=10, n_paths=200, seed=3)
+    a = run_backtest(prices, **kw)
+    b = run_backtest(changed, **kw)
+    cols = ["origin", "horizon", "S0", "p5", "p50", "p95", "var"]
+    pa = a[a["origin_idx"] <= cut][cols].reset_index(drop=True)
+    pb = b[b["origin_idx"] <= cut][cols].reset_index(drop=True)
+    assert len(pa) > 0
+    pd.testing.assert_frame_equal(pa, pb)
+
+
+def test_reproducible_and_common_random_numbers(prices):
+    kw = dict(horizons=(5,), window=200, step=20, n_paths=200, seed=9)
+    a = run_backtest(prices, {"x": GBM, "y": GBM}, **kw)
+    b = run_backtest(prices, {"x": GBM, "y": GBM}, **kw)
+    pd.testing.assert_frame_equal(a, b)
+    ax = a[a.model == "x"].drop(columns="model").reset_index(drop=True)
+    ay = a[a.model == "y"].drop(columns="model").reset_index(drop=True)
+    pd.testing.assert_frame_equal(ax, ay)  # same draws for every model at an origin
+
+
+def test_origin_selection(prices):
+    rec = run_backtest(prices, {"gbm": GBM}, horizons=(5, 60), window=200, step=7, n_paths=20,
+                       start="2024-01-02", end="2025-03-31")
+    o = rec["origin"]
+    assert o.min() >= pd.Timestamp("2024-01-02") and o.max() <= pd.Timestamp("2025-03-31")
+    assert set(np.diff(np.unique(rec["origin_idx"]))) == {7}
+    assert (rec["origin_idx"] >= 200).all()
+    # every row has a realized value at origin + horizon
+    assert (rec["origin_idx"] + rec["horizon"] < len(prices)).all()
+
+
+def test_near_end_origins_keep_short_horizons_only(prices):
+    rec = run_backtest(prices, {"gbm": GBM}, horizons=(5, 60), window=200, step=1, n_paths=20,
+                       start=prices.index[-30])
+    assert set(rec["horizon"]) == {5}
+
+
+def test_errors(prices):
+    with pytest.raises(ValueError):
+        run_backtest(prices.iloc[:100], {"gbm": GBM}, window=500)
+    with pytest.raises(ValueError):
+        run_backtest(prices, {"gbm": GBM}, horizons=(0,))
+
+
+def test_independent_subsample_spacing(prices):
+    rec = run_backtest(prices, {"gbm": GBM}, horizons=(5, 20), window=200, step=5, n_paths=20)
+    ind = independent_subsample(rec, step=5)
+    for h, g in ind.groupby("horizon"):
+        assert np.diff(np.sort(g["origin_idx"])).min() >= h
+    s = summarize(rec, step=5).set_index("horizon")
+    assert s.loc[20, "n_indep"] == pytest.approx(s.loc[20, "n"] / 4, abs=1)
