@@ -35,8 +35,12 @@ def fan_chart(
     history: pd.Series | None = None,
     paths: np.ndarray | None = None,
     n_sample_paths: int = 30,
+    marks: list[int] | None = None,
 ) -> Path:
-    """Shaded 5-95 / 25-75 bands and median, with optional recent history."""
+    """Shaded 5-95 / 25-75 bands and median, with optional recent history.
+
+    ``marks`` are horizons (steps) to flag with a faint vertical line.
+    """
     out_path = Path(out_path)
     fig, ax = plt.subplots(figsize=(9, 5), dpi=150)
     _style(ax)
@@ -54,6 +58,11 @@ def fan_chart(
         x = np.arange(-len(history) + 1, 1)
         ax.plot(x, history.to_numpy(), color=TEXT, linewidth=1.5, label="History", zorder=4)
     ax.axvline(0, color=TEXT_2, linewidth=0.8, linestyle=":", zorder=1)
+    for h in marks or []:
+        if 0 < h < steps[-1]:
+            ax.axvline(h, color=GRID, linewidth=0.8, zorder=1)
+            ax.annotate(f"{h}d", (h, 0), xycoords=ax.get_xaxis_transform(), xytext=(2, 2),
+                        textcoords="offset points", fontsize=7, color=TEXT_2)
 
     last = steps[-1]
     for col in ("p5", "p50", "p95"):
