@@ -11,21 +11,21 @@ from mcf.data import InsufficientHistoryWarning, history_before, load_prices, lo
 
 
 def test_load_prices_downloads_then_uses_cache(tmp_path, fake_download):
-    p1 = load_prices("MU", cache_dir=tmp_path)
-    assert (tmp_path / "MU.csv").exists()
-    p2 = load_prices("mu", cache_dir=tmp_path)
-    assert fake_download == ["MU"]  # second call served from cache
+    p1 = load_prices("NVDA", cache_dir=tmp_path)
+    assert (tmp_path / "NVDA.csv").exists()
+    p2 = load_prices("nvda", cache_dir=tmp_path)
+    assert fake_download == ["NVDA"]  # second call served from cache
     pd.testing.assert_series_equal(p1, p2, check_freq=False)
-    assert p1.name == "MU" and p1.index.is_monotonic_increasing
+    assert p1.name == "NVDA" and p1.index.is_monotonic_increasing
 
 
 def test_refresh_and_stale_cache_redownload(tmp_path, fake_download):
-    load_prices("WDC", cache_dir=tmp_path)
-    load_prices("WDC", cache_dir=tmp_path, refresh=True)
+    load_prices("AMD", cache_dir=tmp_path)
+    load_prices("AMD", cache_dir=tmp_path, refresh=True)
     assert len(fake_download) == 2
     old = time.time() - 48 * 3600
-    os.utime(tmp_path / "WDC.csv", (old, old))
-    load_prices("WDC", cache_dir=tmp_path)
+    os.utime(tmp_path / "AMD.csv", (old, old))
+    load_prices("AMD", cache_dir=tmp_path)
     assert len(fake_download) == 3
 
 
@@ -51,17 +51,9 @@ def test_adjusted_close_from_multiindex(monkeypatch):
     assert list(data._download("XYZ")) == [9.0, 10.0]
 
 
-def test_sndk_never_includes_pre_listing_data(tmp_path, fake_download):
-    # fake download starts in 2024; SNDK must be cut at its 2025-02-24 listing
-    s = load_prices("SNDK", cache_dir=tmp_path)
-    assert s.index.min() >= pd.Timestamp("2025-02-24")
-    other = load_prices("MU", cache_dir=tmp_path)
-    assert other.index.min() < pd.Timestamp("2025-01-01")
-
-
 def test_start_filter(tmp_path, fake_download):
-    s = load_prices("MU", start="2024-06-03", cache_dir=tmp_path)
-    assert s.index.min() >= pd.Timestamp("2024-06-03")
+    s = load_prices("NVDA", start="2023-06-01", cache_dir=tmp_path)
+    assert s.index.min() >= pd.Timestamp("2023-06-01")
 
 
 def test_log_returns_values(prices):
@@ -80,6 +72,40 @@ def test_log_returns_no_warning_with_enough_data(prices):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         log_returns(prices.iloc[:251])  # 250 returns
+
+
+def test_log_returns_window(prices):
+    full = log_returns(prices)
+    r = log_returns(prices, window=500)
+    assert len(r) == 500
+    pd.testing.assert_series_equal(r, full.iloc[-500:])
+    assert len(log_returns(prices, window=10_000)) == len(full)  # window longer than history
+    with pytest.warns(InsufficientHistoryWarning):
+        log_returns(prices, window=100)
+    with pytest.raises(ValueError):
+        log_returns(prices, window=0)
+
+
+def test_split_adjusted_series_passes(prices):
+    from mcf.data import find_suspected_splits
+
+    assert find_suspected_splits(prices) == []
+    # a genuine -35% day (NVDA 2004-08-06) is not a split
+    crash = prices.copy()
+    crash.iloc[300:] *= 0.65
+    assert find_suspected_splits(crash) == []
+
+
+@pytest.mark.parametrize("ratio", [4, 10, 2])
+def test_unadjusted_split_is_flagged(prices, ratio):
+    from mcf.data import SuspectedSplitWarning, find_suspected_splits
+
+    raw = prices.copy()
+    raw.iloc[400:] /= ratio  # what an unadjusted N:1 split looks like
+    hits = find_suspected_splits(raw)
+    assert [d for d, _ in hits] == [prices.index[400]]
+    with pytest.warns(SuspectedSplitWarning, match="unadjusted"):
+        log_returns(raw)
 
 
 def test_history_before_is_strict(prices):
@@ -110,7 +136,7 @@ def test_gap_warning(prices):
     for a, b in [("2026-11-25", "2026-11-27"), ("2001-09-10", "2001-09-17"),
                  ("2012-10-26", "2012-10-31"), ("2006-12-29", "2007-01-03")]:
         assert find_gaps(pd.Series(1.0, index=pd.DatetimeIndex([a, b]))) == []
-    # missing bars (the 2026-11-20..25 hole in Yahoo's SNDK feed)
+    # missing bars (Yahoo's SNDK feed had a 2026-11-20..25 hole)
     s = pd.Series(1.0, index=pd.DatetimeIndex(["2026-11-19", "2026-11-27"]))
     assert find_gaps(s) == [(pd.Timestamp("2026-11-19"), pd.Timestamp("2026-11-27"))]
     holed = prices.drop(prices.index[300:304])

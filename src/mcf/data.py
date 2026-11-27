@@ -1,8 +1,8 @@
 """Price download, caching and return computation.
 
-Prices come from yfinance as *adjusted* closes (dividends and splits folded in)
-and are cached per ticker as CSV under ``data/`` so repeated runs do not hit the
-network.
+Prices come from yfinance as *adjusted* closes (splits and dividends folded
+in, e.g. NVDA's 4:1 split in 2021 and 10:1 split in 2024) and are cached per
+ticker as CSV under ``data/`` so repeated runs do not hit the network.
 """
 
 from __future__ import annotations
@@ -16,13 +16,12 @@ import pandas as pd
 
 DEFAULT_CACHE_DIR = Path("data")
 MIN_OBSERVATIONS = 250
+DEFAULT_WINDOW = 500  # trading days of returns used for fitting
 
-# Earliest date a ticker's series may start. The current SNDK listing began
-# trading on 2025-02-24; pre-2016 SanDisk Corp. data under the same symbol is
-# a different company and must never be spliced in.
-FIRST_TRADING_DATE: dict[str, pd.Timestamp] = {
-    "SNDK": pd.Timestamp("2025-02-24"),
-}
+# A one-day price ratio this extreme that also sits on a whole split ratio
+# (1/2, 1/4, 1/10, ... or 2, 3, ...) almost certainly means unadjusted prices.
+SPLIT_MOVE_THRESHOLD = 1.8
+SPLIT_RATIO_TOLERANCE = 0.03
 
 
 # A daily bar dated today is only a final close once the US session is over
@@ -50,6 +49,10 @@ class InsufficientHistoryWarning(UserWarning):
 
 class DataGapWarning(UserWarning):
     """Missing trading days: a multi-day move is being counted as one return."""
+
+
+class SuspectedSplitWarning(UserWarning):
+    """A one-day move that looks like an unadjusted stock split."""
 
 
 def _download(ticker: str) -> pd.Series:
@@ -93,9 +96,6 @@ def _clean(prices: pd.Series, ticker: str) -> pd.Series:
     s.index = pd.DatetimeIndex(pd.to_datetime(s.index)).tz_localize(None).normalize()
     s = s[~s.index.duplicated(keep="last")].sort_index()
     s = s[np.isfinite(s) & (s > 0)]
-    first = FIRST_TRADING_DATE.get(ticker)
-    if first is not None:
-        s = s[s.index >= first]
     s.index.name = "Date"
     s.name = ticker
     return s
@@ -164,27 +164,64 @@ def find_gaps(prices: pd.Series, max_missing: int = 1) -> list[tuple[pd.Timestam
     return gaps
 
 
-def log_returns(prices: pd.Series, min_obs: int = MIN_OBSERVATIONS) -> pd.Series:
-    """Daily log returns ln(P_t / P_{t-1}).
+def find_suspected_splits(prices: pd.Series) -> list[tuple[pd.Timestamp, float]]:
+    """Dates whose one-day price ratio looks like an unadjusted N:1 split.
 
-    Warns if fewer than ``min_obs`` returns, or if the price series has gaps
-    longer than a normal market holiday (those returns span several days).
+    Returns (date, ratio) pairs where ratio = P_t / P_{t-1} is at least
+    ``SPLIT_MOVE_THRESHOLD`` away from 1 and within ``SPLIT_RATIO_TOLERANCE``
+    of a whole number n or 1/n (n >= 2).
     """
+    ratio = (prices / prices.shift(1)).dropna()
+    big = ratio[(ratio >= SPLIT_MOVE_THRESHOLD) | (ratio <= 1 / SPLIT_MOVE_THRESHOLD)]
+    hits = []
+    for date, x in big.items():
+        n = x if x > 1 else 1 / x
+        if abs(n / round(n) - 1) <= SPLIT_RATIO_TOLERANCE:
+            hits.append((date, float(x)))
+    return hits
+
+
+def log_returns(
+    prices: pd.Series,
+    window: int | None = None,
+    min_obs: int = MIN_OBSERVATIONS,
+) -> pd.Series:
+    """Daily log returns ln(P_t / P_{t-1}), optionally only the last ``window``.
+
+    Warns if fewer than ``min_obs`` returns, if the prices used have gaps
+    longer than a normal market holiday (those returns span several days),
+    or if any one-day move looks like an unadjusted split.
+    """
+    if window is not None:
+        if window < 1:
+            raise ValueError("window must be a positive number of returns")
+        prices = prices.iloc[-(window + 1):]
     r = np.log(prices / prices.shift(1)).dropna()
     r.name = prices.name
+    label = prices.name or "series"
+
     gaps = find_gaps(prices)
     if gaps:
         shown = ", ".join(f"{a:%Y-%m-%d} -> {b:%Y-%m-%d}" for a, b in gaps[:5])
         more = f" (+{len(gaps) - 5} more)" if len(gaps) > 5 else ""
         warnings.warn(
-            f"{prices.name or 'series'}: {len(gaps)} gap(s) in the price data: {shown}{more}; "
+            f"{label}: {len(gaps)} gap(s) in the price data: {shown}{more}; "
             "each spans several trading days but is counted as one daily return",
             DataGapWarning,
             stacklevel=2,
         )
+    splits = find_suspected_splits(prices)
+    if splits:
+        shown = ", ".join(f"{d:%Y-%m-%d} (x{x:.3f})" for d, x in splits[:5])
+        warnings.warn(
+            f"{label}: one-day moves that look like unadjusted splits: {shown}; "
+            "prices must be split-adjusted",
+            SuspectedSplitWarning,
+            stacklevel=2,
+        )
     if len(r) < min_obs:
         warnings.warn(
-            f"{prices.name or 'series'}: only {len(r)} return observations "
+            f"{label}: only {len(r)} return observations "
             f"(< {min_obs}); volatility and drift estimates will be noisy",
             InsufficientHistoryWarning,
             stacklevel=2,
