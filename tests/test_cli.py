@@ -91,3 +91,26 @@ def test_comparison_tickers(tmp_path, fake_download, capsys, ticker):
                    "--cache-dir", str(tmp_path / "data")])
     assert rc == 0
     assert ticker in capsys.readouterr().out
+
+
+def test_backtest_command(tmp_path, fake_download, capsys):
+    rc = cli.main(["backtest", "--window", "250", "--step", "20", "--paths", "200",
+                   "--cache-dir", str(tmp_path / "data"), "--outdir", str(tmp_path / "out")])
+    assert rc == 0
+    out = capsys.readouterr().out
+    for token in ("NVDA backtest", "h = 5d", "h = 20d", "h = 60d", "historical", "zero", "risk_free", "target"):
+        assert token in out
+    files = sorted(p.name for p in (tmp_path / "out").iterdir())
+    assert any(f.endswith("_records.csv") for f in files)
+    assert any(f.endswith("_summary.csv") for f in files)
+    assert any(f.endswith("_pit.png") for f in files)
+    assert any(f.endswith("_calibration.png") for f in files)
+    summary = pd.read_csv(next((tmp_path / "out").glob("*_summary.csv")))
+    assert set(summary["model"]) == {"historical", "zero", "risk_free"}
+    assert len(summary) == 9
+
+
+def test_backtest_defaults():
+    a = cli.build_parser().parse_args(["backtest"])
+    assert a.ticker == "NVDA" and a.window == 500 and a.horizon == [5, 20, 60]
+    assert a.drift == ["historical", "zero", "risk_free"]

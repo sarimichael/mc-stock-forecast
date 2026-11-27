@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from mcf import data, metrics, plots
+from mcf import backtest, data, metrics, plots
 from mcf.simulators import DRIFTS, GBM
 
 DEFAULT_TICKER = "NVDA"
@@ -39,7 +39,88 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--cache-dir", default=str(data.DEFAULT_CACHE_DIR))
     f.add_argument("--outdir", default="outputs")
     f.add_argument("--no-plots", action="store_true")
+
+    b = sub.add_parser("backtest", help="rolling-origin calibration backtest")
+    b.add_argument("--ticker", default=DEFAULT_TICKER)
+    b.add_argument("--horizon", type=int, nargs="+", default=list(DEFAULT_HORIZONS),
+                   help="trading days ahead; one or more (default 5 20 60)")
+    b.add_argument("--drift", choices=DRIFTS, nargs="+", default=list(DRIFTS),
+                   help="GBM drift variants to compare (default: all)")
+    b.add_argument("--risk-free", type=float, default=0.04)
+    b.add_argument("--window", type=int, default=data.DEFAULT_WINDOW, help="fit window in daily returns")
+    b.add_argument("--step", type=int, default=5, help="trading days between forecast origins (default 5)")
+    b.add_argument("--paths", type=int, default=2000, help="simulated paths per origin (default 2000)")
+    b.add_argument("--seed", type=int, default=42)
+    b.add_argument("--start", default=None, help="first origin date")
+    b.add_argument("--end", default=None, help="last origin date")
+    b.add_argument("--refresh", action="store_true")
+    b.add_argument("--cache-dir", default=str(data.DEFAULT_CACHE_DIR))
+    b.add_argument("--outdir", default="outputs")
+    b.add_argument("--no-plots", action="store_true")
     return parser
+
+
+def format_summary(summary) -> str:
+    cols = ["n", "n_indep", "cov50", "cov90", "var_rate", "kupiec_p", "pit_mean", "pit_sd", "ks_p", "crps"]
+    heads = ["n", "n_ind", "cov50", "cov90", "VaR95", "kupiec_p", "pit_mean", "pit_sd", "ks_p", "CRPS"]
+    target = ["", "", "0.50", "0.90", "0.05", ">0.05", "0.50", "0.289", ">0.05", "lower"]
+    w = 9
+    lines = []
+    for h, g in summary.groupby("horizon"):
+        lines.append(f"{f'h = {h}d':<14}" + "".join(f"{c:>{w}}" for c in heads))
+        for _, row in g.iterrows():
+            cells = []
+            for c in cols:
+                v = row[c]
+                if c in ("n", "n_indep"):
+                    cells.append(f"{int(v):>{w}}")
+                elif c == "crps":
+                    cells.append(f"{v:>{w}.4f}")
+                else:
+                    cells.append(f"{v:>{w}.3f}")
+            lines.append(f"  {row['model']:<12}" + "".join(cells))
+        lines.append(f"  {'target':<12}" + "".join(f"{t:>{w}}" for t in target))
+        lines.append("")
+    return "\n".join(lines)
+
+
+def run_backtest_cmd(args: argparse.Namespace) -> dict:
+    ticker = args.ticker.upper()
+    prices = data.load_prices(ticker, cache_dir=args.cache_dir, refresh=args.refresh)
+    data.log_returns(prices)  # one pass of the gap / split / length checks on the full history
+    models = {d: (lambda d=d: GBM(drift=d, risk_free_rate=args.risk_free)) for d in args.drift}
+    records = backtest.run_backtest(prices, models, horizons=args.horizon, window=args.window,
+                                    step=args.step, n_paths=args.paths, seed=args.seed,
+                                    start=args.start, end=args.end)
+    summary = backtest.summarize(records, step=args.step)
+
+    origins = records["origin"]
+    lines = [
+        f"{ticker} backtest: GBM, fit window {args.window}, origins every {args.step} trading days, "
+        f"{args.paths:,} paths, seed {args.seed}",
+        f"origins {origins.min():%Y-%m-%d} to {origins.max():%Y-%m-%d} "
+        f"({records['origin_idx'].nunique():,} origins; tests use non-overlapping origins only)",
+        "",
+        format_summary(summary),
+        "cov50/cov90: share of realized prices inside the 25-75 / 5-95 bands. VaR95: share of",
+        "losses beyond the 95% VaR. pit_sd above 0.289 means bands too narrow. CRPS of S_T/S0.",
+    ]
+
+    outdir = Path(args.outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    stem = f"{ticker}_backtest_w{args.window}_s{args.step}"
+    files = [outdir / f"{stem}_records.csv", outdir / f"{stem}_summary.csv"]
+    records.to_csv(files[0], index=False)
+    summary.to_csv(files[1], index=False)
+    if not args.no_plots:
+        files.append(plots.pit_histograms(records, outdir / f"{stem}_pit.png",
+                                          f"{ticker} PIT histograms (flat = calibrated)"))
+        files.append(plots.calibration_curve(records, outdir / f"{stem}_calibration.png",
+                                             f"{ticker} interval calibration, window {args.window}"))
+    lines.append("")
+    lines += [f"saved {p}" for p in files]
+    print("\n".join(lines))
+    return {"records": records, "summary": summary, "files": files}
 
 
 def run_forecast(args: argparse.Namespace) -> dict:
@@ -117,6 +198,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "forecast":
         run_forecast(args)
+    elif args.command == "backtest":
+        run_backtest_cmd(args)
     return 0
 
 

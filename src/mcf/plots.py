@@ -122,3 +122,76 @@ def terminal_histogram(
     fig.savefig(out_path)
     plt.close(fig)
     return out_path
+
+
+SERIES = [BLUE, ORANGE, "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+
+
+def pit_histograms(records: pd.DataFrame, out_path: str | Path, title: str, bins: int = 10) -> Path:
+    """Grid of PIT histograms: one row per model, one column per horizon.
+
+    A calibrated forecast gives flat bars at density 1. A U shape means the
+    bands are too narrow; a hump means too wide; a slope means biased drift.
+    """
+    out_path = Path(out_path)
+    models = list(dict.fromkeys(records["model"]))
+    horizons = sorted(records["horizon"].unique())
+    fig, axes = plt.subplots(len(models), len(horizons), figsize=(3.2 * len(horizons), 2.4 * len(models) + 0.6),
+                             dpi=150, squeeze=False, sharex=True, sharey=True)
+    for i, m in enumerate(models):
+        for j, h in enumerate(horizons):
+            ax = axes[i][j]
+            _style(ax)
+            pits = records.loc[(records["model"] == m) & (records["horizon"] == h), "pit"]
+            ax.hist(pits, bins=bins, range=(0, 1), density=True, color=BLUE, edgecolor="white", linewidth=0.8)
+            ax.axhline(1.0, color=TEXT, linestyle="--", linewidth=1)
+            if i == 0:
+                ax.set_title(f"{h}-day horizon", fontsize=9, color=TEXT)
+            if j == 0:
+                ax.set_ylabel(f"{m}\ndensity", fontsize=8, color=TEXT_2)
+            if i == len(models) - 1:
+                ax.set_xlabel("PIT", fontsize=8, color=TEXT_2)
+    fig.suptitle(title, x=0.01, ha="left", fontsize=11, color=TEXT)
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path)
+    plt.close(fig)
+    return out_path
+
+
+def calibration_curve(records: pd.DataFrame, out_path: str | Path, title: str) -> Path:
+    """Empirical vs nominal coverage of central intervals, one panel per horizon.
+
+    Points below the diagonal mean intervals are too narrow (overconfident).
+    """
+    from mcf.metrics import central_coverage
+
+    out_path = Path(out_path)
+    models = list(dict.fromkeys(records["model"]))
+    horizons = sorted(records["horizon"].unique())
+    levels = np.linspace(0.1, 0.9, 9)
+    fig, axes = plt.subplots(1, len(horizons), figsize=(3.6 * len(horizons), 4.3), dpi=150,
+                             squeeze=False, sharey=True)
+    for j, h in enumerate(horizons):
+        ax = axes[0][j]
+        _style(ax)
+        ax.grid(axis="x", color=GRID, linewidth=0.8)
+        ax.plot([0, 1], [0, 1], color=TEXT_2, linestyle="--", linewidth=1, label="Perfect calibration")
+        for k, m in enumerate(models):
+            pits = records.loc[(records["model"] == m) & (records["horizon"] == h), "pit"].to_numpy()
+            ax.plot(levels, central_coverage(pits, levels), color=SERIES[k % len(SERIES)], linewidth=2,
+                    marker="o", markersize=4, label=m)
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 1)
+        ax.set_aspect("equal")
+        ax.set_title(f"{h}-day horizon", fontsize=9, color=TEXT)
+        ax.set_xlabel("Nominal central interval", fontsize=8, color=TEXT_2)
+        if j == 0:
+            ax.set_ylabel("Share of realized prices inside", fontsize=8, color=TEXT_2)
+    axes[0][0].legend(loc="upper left", frameon=False, fontsize=7, labelcolor=TEXT)
+    fig.suptitle(title, x=0.01, ha="left", fontsize=11, color=TEXT)
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path)
+    plt.close(fig)
+    return out_path
