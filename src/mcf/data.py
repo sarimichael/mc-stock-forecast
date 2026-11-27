@@ -25,8 +25,31 @@ FIRST_TRADING_DATE: dict[str, pd.Timestamp] = {
 }
 
 
+# A daily bar dated today is only a final close once the US session is over
+# (16:00 New York time, plus a buffer for late prints).
+MARKET_TZ = "America/New_York"
+CLOSE_CUTOFF = pd.Timedelta(hours=16, minutes=30)
+
+
+# Unscheduled multi-day or special NYSE closures. Together with at most one
+# regular holiday between two bars, these explain every legitimate gap; any
+# other missing weekday means bars are missing from the source data.
+SPECIAL_CLOSURES = pd.DatetimeIndex([
+    "2001-09-11", "2001-09-12", "2001-09-13", "2001-09-14",  # 9/11
+    "2004-06-11",  # Reagan funeral
+    "2007-01-02",  # Ford funeral
+    "2012-10-29", "2012-10-30",  # Hurricane Sandy
+    "2018-12-05",  # G.H.W. Bush funeral
+    "2025-01-09",  # Carter funeral
+])
+
+
 class InsufficientHistoryWarning(UserWarning):
     """Fewer return observations than are needed for a stable fit."""
+
+
+class DataGapWarning(UserWarning):
+    """Missing trading days: a multi-day move is being counted as one return."""
 
 
 def _download(ticker: str) -> pd.Series:
@@ -50,6 +73,19 @@ def _download(ticker: str) -> pd.Series:
     if "Adj Close" not in df.columns:
         raise ValueError(f"yfinance data for {ticker!r} has no 'Adj Close' column")
     return df["Adj Close"]
+
+
+def drop_incomplete_bar(prices: pd.Series, now: pd.Timestamp | None = None) -> pd.Series:
+    """Drop a bar dated today (New York) if the session has not yet closed.
+
+    During market hours yfinance reports the live price as today's close;
+    using or caching it would treat an intraday quote as a closing price.
+    """
+    now = pd.Timestamp.now(tz=MARKET_TZ) if now is None else pd.Timestamp(now).tz_convert(MARKET_TZ)
+    today = now.tz_localize(None).normalize()
+    if now.tz_localize(None) - today < CLOSE_CUTOFF:
+        prices = prices[prices.index < today]
+    return prices
 
 
 def _clean(prices: pd.Series, ticker: str) -> pd.Series:
@@ -90,7 +126,7 @@ def load_prices(
         cached = pd.read_csv(path, index_col=0, parse_dates=True).iloc[:, 0]
         prices = _clean(cached, ticker)
     else:
-        prices = _clean(_download(ticker), ticker)
+        prices = drop_incomplete_bar(_clean(_download(ticker), ticker))
         if prices.empty:
             raise ValueError(f"no usable adjusted-close data for {ticker!r}")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -108,10 +144,44 @@ def history_before(prices: pd.Series, asof: str | pd.Timestamp | None) -> pd.Ser
     return prices[prices.index < pd.Timestamp(asof)]
 
 
+def find_gaps(prices: pd.Series, max_missing: int = 1) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """(previous, next) bar pairs with more than ``max_missing`` weekdays between them.
+
+    Weekdays that are known special closures are not counted, so a regular
+    holiday (one missing weekday) passes but a run of missing bars does not.
+    """
+    idx = prices.index
+    if len(idx) < 2:
+        return []
+    days = idx.values.astype("datetime64[D]")
+    weekdays_between = np.busday_count(days[:-1] + np.timedelta64(1, "D"), days[1:])
+    gaps = []
+    for i in np.flatnonzero(weekdays_between > max_missing):
+        a, b = idx[i], idx[i + 1]
+        missing = pd.bdate_range(a + pd.Timedelta(days=1), b - pd.Timedelta(days=1))
+        if len(missing.difference(SPECIAL_CLOSURES)) > max_missing:
+            gaps.append((a, b))
+    return gaps
+
+
 def log_returns(prices: pd.Series, min_obs: int = MIN_OBSERVATIONS) -> pd.Series:
-    """Daily log returns ln(P_t / P_{t-1}); warns if fewer than ``min_obs``."""
+    """Daily log returns ln(P_t / P_{t-1}).
+
+    Warns if fewer than ``min_obs`` returns, or if the price series has gaps
+    longer than a normal market holiday (those returns span several days).
+    """
     r = np.log(prices / prices.shift(1)).dropna()
     r.name = prices.name
+    gaps = find_gaps(prices)
+    if gaps:
+        shown = ", ".join(f"{a:%Y-%m-%d} -> {b:%Y-%m-%d}" for a, b in gaps[:5])
+        more = f" (+{len(gaps) - 5} more)" if len(gaps) > 5 else ""
+        warnings.warn(
+            f"{prices.name or 'series'}: {len(gaps)} gap(s) in the price data: {shown}{more}; "
+            "each spans several trading days but is counted as one daily return",
+            DataGapWarning,
+            stacklevel=2,
+        )
     if len(r) < min_obs:
         warnings.warn(
             f"{prices.name or 'series'}: only {len(r)} return observations "

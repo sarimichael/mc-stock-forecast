@@ -88,3 +88,33 @@ def test_history_before_is_strict(prices):
     assert h.index.max() < asof
     assert len(h) == 200
     assert history_before(prices, None) is prices
+
+
+def test_drop_incomplete_bar():
+    idx = pd.DatetimeIndex(["2026-11-25", "2026-11-26", "2026-11-27"])
+    s = pd.Series([1.0, 2.0, 3.0], index=idx)
+    intraday = pd.Timestamp("2026-11-27 12:00", tz="America/New_York")
+    after_close = pd.Timestamp("2026-11-27 17:00", tz="America/New_York")
+    assert list(data.drop_incomplete_bar(s, intraday).index) == list(idx[:2])
+    assert list(data.drop_incomplete_bar(s, after_close).index) == list(idx)
+    # earlier days are never touched
+    next_morning = pd.Timestamp("2026-11-28 09:00", tz="America/New_York")
+    assert len(data.drop_incomplete_bar(s, next_morning)) == 3
+
+
+def test_gap_warning(prices):
+    from mcf.data import DataGapWarning, find_gaps
+
+    assert find_gaps(prices) == []  # business days only, max gap Fri -> Mon
+    # a single holiday is fine; known special closures are fine
+    for a, b in [("2026-11-25", "2026-11-27"), ("2001-09-10", "2001-09-17"),
+                 ("2012-10-26", "2012-10-31"), ("2006-12-29", "2007-01-03")]:
+        assert find_gaps(pd.Series(1.0, index=pd.DatetimeIndex([a, b]))) == []
+    # missing bars (the 2026-11-20..25 hole in Yahoo's SNDK feed)
+    s = pd.Series(1.0, index=pd.DatetimeIndex(["2026-11-19", "2026-11-27"]))
+    assert find_gaps(s) == [(pd.Timestamp("2026-11-19"), pd.Timestamp("2026-11-27"))]
+    holed = prices.drop(prices.index[300:304])
+    gaps = find_gaps(holed)
+    assert gaps == [(prices.index[299], prices.index[304])]
+    with pytest.warns(DataGapWarning, match="1 gap"):
+        log_returns(holed)
