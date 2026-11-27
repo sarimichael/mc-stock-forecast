@@ -94,11 +94,13 @@ def test_comparison_tickers(tmp_path, fake_download, capsys, ticker):
 
 
 def test_backtest_command(tmp_path, fake_download, capsys):
-    rc = cli.main(["backtest", "--window", "250", "--step", "20", "--paths", "200",
+    rc = cli.main(["backtest", "--window", "250", "--step", "20", "--paths", "200", "--model", "gbm",
+                   "--drift", "historical", "zero", "risk_free",
                    "--cache-dir", str(tmp_path / "data"), "--outdir", str(tmp_path / "out")])
     assert rc == 0
     out = capsys.readouterr().out
-    for token in ("NVDA backtest", "h = 5d", "h = 20d", "h = 60d", "historical", "zero", "risk_free", "target"):
+    for token in ("NVDA backtest", "h = 5d", "h = 20d", "h = 60d", "gbm-historical", "gbm-zero",
+                  "gbm-risk_free", "target"):
         assert token in out
     files = sorted(p.name for p in (tmp_path / "out").iterdir())
     assert any(f.endswith("_records.csv") for f in files)
@@ -106,11 +108,30 @@ def test_backtest_command(tmp_path, fake_download, capsys):
     assert any(f.endswith("_pit.png") for f in files)
     assert any(f.endswith("_calibration.png") for f in files)
     summary = pd.read_csv(next((tmp_path / "out").glob("*_summary.csv")))
-    assert set(summary["model"]) == {"historical", "zero", "risk_free"}
+    assert set(summary["model"]) == {"gbm-historical", "gbm-zero", "gbm-risk_free"}
     assert len(summary) == 9
 
 
 def test_backtest_defaults():
     a = cli.build_parser().parse_args(["backtest"])
     assert a.ticker == "NVDA" and a.window == 500 and a.horizon == [5, 20, 60]
-    assert a.drift == ["historical", "zero", "risk_free"]
+    assert a.model == ["gbm", "garch"] and a.drift == ["historical"]
+    assert a.dist == "t" and not a.asymmetric
+
+
+def test_forecast_with_garch(tmp_path, fake_download, capsys):
+    res = run(tmp_path, "--model", "garch", "--asymmetric", "--horizon", "5", "20")
+    out = capsys.readouterr().out
+    assert "GJR-GARCH(1,1)-t" in out and "long-run vol" in out and "persistence" in out
+    assert res["model"].asymmetric and res["model"].dist == "t"
+    assert any("_garch_" in f.name for f in res["files"])
+
+
+def test_backtest_gbm_vs_garch(tmp_path, fake_download, capsys):
+    rc = cli.main(["backtest", "--window", "250", "--step", "40", "--paths", "200", "--horizon", "5", "20",
+                   "--no-plots", "--cache-dir", str(tmp_path / "data"), "--outdir", str(tmp_path / "out")])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "GBM, GARCH(1,1)-t" in out
+    summary = pd.read_csv(next((tmp_path / "out").glob("*_summary.csv")))
+    assert set(summary["model"]) == {"gbm-historical", "garch-historical"}

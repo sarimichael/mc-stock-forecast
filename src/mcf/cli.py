@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from mcf import backtest, data, metrics, plots
-from mcf.simulators import DRIFTS, GBM
+from mcf.simulators import DRIFTS, GARCH, MODELS, make_simulator
 
 DEFAULT_TICKER = "NVDA"
 DEFAULT_HORIZONS = (5, 20, 60)
@@ -25,6 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="trading days ahead; one or more (default 5 20 60)")
     f.add_argument("--paths", type=int, default=10_000, help="number of simulated paths")
     f.add_argument("--strike", type=float, default=None, help="strike K for P(S_T > K); default S0")
+    f.add_argument("--model", choices=MODELS, default="gbm", help="simulator (default gbm)")
     f.add_argument("--drift", choices=DRIFTS, default="historical")
     f.add_argument("--risk-free", type=float, default=0.04,
                    help="annual continuously compounded rate for --drift risk_free (default 0.04)")
@@ -39,13 +40,16 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--cache-dir", default=str(data.DEFAULT_CACHE_DIR))
     f.add_argument("--outdir", default="outputs")
     f.add_argument("--no-plots", action="store_true")
+    _add_garch_options(f)
 
     b = sub.add_parser("backtest", help="rolling-origin calibration backtest")
     b.add_argument("--ticker", default=DEFAULT_TICKER)
     b.add_argument("--horizon", type=int, nargs="+", default=list(DEFAULT_HORIZONS),
                    help="trading days ahead; one or more (default 5 20 60)")
-    b.add_argument("--drift", choices=DRIFTS, nargs="+", default=list(DRIFTS),
-                   help="GBM drift variants to compare (default: all)")
+    b.add_argument("--model", choices=MODELS, nargs="+", default=list(MODELS),
+                   help="simulators to compare (default: gbm garch)")
+    b.add_argument("--drift", choices=DRIFTS, nargs="+", default=["historical"],
+                   help="drift variants to compare (default: historical)")
     b.add_argument("--risk-free", type=float, default=0.04)
     b.add_argument("--window", type=int, default=data.DEFAULT_WINDOW, help="fit window in daily returns")
     b.add_argument("--step", type=int, default=5, help="trading days between forecast origins (default 5)")
@@ -57,7 +61,35 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--cache-dir", default=str(data.DEFAULT_CACHE_DIR))
     b.add_argument("--outdir", default="outputs")
     b.add_argument("--no-plots", action="store_true")
+    _add_garch_options(b)
     return parser
+
+
+def _add_garch_options(p: argparse.ArgumentParser) -> None:
+    g = p.add_argument_group("GARCH options")
+    g.add_argument("--dist", choices=("t", "normal"), default="t", help="GARCH shock distribution (default t)")
+    g.add_argument("--asymmetric", action="store_true",
+                   help="GJR-GARCH: negative shocks raise volatility more than positive ones")
+
+
+def _factory(model: str, drift: str, args: argparse.Namespace):
+    kw = {"dist": args.dist, "asymmetric": args.asymmetric} if model == "garch" else {}
+    return lambda: make_simulator(model, drift=drift, risk_free_rate=args.risk_free, **kw)
+
+
+def model_label(model: str, args: argparse.Namespace) -> str:
+    if model == "gbm":
+        return "GBM"
+    return f"{'GJR-' if args.asymmetric else ''}GARCH(1,1)-{args.dist}"
+
+
+def describe_fit(model) -> str:
+    if isinstance(model, GARCH):
+        nu = f", nu {model.nu_:.1f}" if model.dist == "t" else ""
+        conv = "" if model.converged_ else "  [optimizer did not converge]"
+        return (f"next-day vol {model.annual_volatility:.1%}/yr, long-run vol "
+                f"{model.long_run_annual_volatility:.1%}/yr, persistence {model.persistence:.3f}{nu}{conv}")
+    return f"vol {model.annual_volatility:.1%}/yr, drift mu {model.annual_drift:+.1%}/yr"
 
 
 def format_summary(summary) -> str:
@@ -65,9 +97,10 @@ def format_summary(summary) -> str:
     heads = ["n", "n_ind", "cov50", "cov90", "VaR95", "kupiec_p", "pit_mean", "pit_sd", "ks_p", "CRPS"]
     target = ["", "", "0.50", "0.90", "0.05", ">0.05", "0.50", "0.289", ">0.05", "lower"]
     w = 9
+    lw = max(12, int(summary["model"].str.len().max()) + 2)
     lines = []
     for h, g in summary.groupby("horizon"):
-        lines.append(f"{f'h = {h}d':<14}" + "".join(f"{c:>{w}}" for c in heads))
+        lines.append(f"{f'h = {h}d':<{lw + 2}}" + "".join(f"{c:>{w}}" for c in heads))
         for _, row in g.iterrows():
             cells = []
             for c in cols:
@@ -78,8 +111,8 @@ def format_summary(summary) -> str:
                     cells.append(f"{v:>{w}.4f}")
                 else:
                     cells.append(f"{v:>{w}.3f}")
-            lines.append(f"  {row['model']:<12}" + "".join(cells))
-        lines.append(f"  {'target':<12}" + "".join(f"{t:>{w}}" for t in target))
+            lines.append(f"  {row['model']:<{lw}}" + "".join(cells))
+        lines.append(f"  {'target':<{lw}}" + "".join(f"{t:>{w}}" for t in target))
         lines.append("")
     return "\n".join(lines)
 
@@ -88,7 +121,7 @@ def run_backtest_cmd(args: argparse.Namespace) -> dict:
     ticker = args.ticker.upper()
     prices = data.load_prices(ticker, cache_dir=args.cache_dir, refresh=args.refresh)
     data.log_returns(prices)  # one pass of the gap / split / length checks on the full history
-    models = {d: (lambda d=d: GBM(drift=d, risk_free_rate=args.risk_free)) for d in args.drift}
+    models = {f"{m}-{d}": _factory(m, d, args) for m in args.model for d in args.drift}
     records = backtest.run_backtest(prices, models, horizons=args.horizon, window=args.window,
                                     step=args.step, n_paths=args.paths, seed=args.seed,
                                     start=args.start, end=args.end)
@@ -96,7 +129,7 @@ def run_backtest_cmd(args: argparse.Namespace) -> dict:
 
     origins = records["origin"]
     lines = [
-        f"{ticker} backtest: GBM, fit window {args.window}, origins every {args.step} trading days, "
+        f"{ticker} backtest: {', '.join(model_label(m, args) for m in args.model)}, fit window {args.window}, origins every {args.step} trading days, "
         f"{args.paths:,} paths, seed {args.seed}",
         f"origins {origins.min():%Y-%m-%d} to {origins.max():%Y-%m-%d} "
         f"({records['origin_idx'].nunique():,} origins; tests use non-overlapping origins only)",
@@ -138,7 +171,8 @@ def run_forecast(args: argparse.Namespace) -> dict:
     origin = hist.index[-1]
     S0 = float(hist.iloc[-1])
     rets = data.log_returns(hist, window=args.window or None)
-    model = GBM(drift=args.drift, risk_free_rate=args.risk_free).fit(rets)
+    model = _factory(args.model, args.drift, args)().fit(rets)
+    label = model_label(args.model, args)
     rng = np.random.default_rng(args.seed)
     paths = model.simulate(S0, H, args.paths, rng)  # one set of paths; read each horizon off it
 
@@ -154,9 +188,9 @@ def run_forecast(args: argparse.Namespace) -> dict:
 
     window_desc = f"last {model.n_obs_}" if args.window else f"all {model.n_obs_}"
     lines = [
-        f"{ticker}  GBM (drift={args.drift})  origin {origin:%Y-%m-%d}  S0 = {S0:,.2f}",
-        f"fit: {window_desc} daily log returns ({rets.index[0]:%Y-%m-%d} to {rets.index[-1]:%Y-%m-%d}), "
-        f"vol {model.annual_volatility:.1%}/yr, drift mu {model.annual_drift:+.1%}/yr",
+        f"{ticker}  {label} (drift={args.drift})  origin {origin:%Y-%m-%d}  S0 = {S0:,.2f}",
+        f"fit: {window_desc} daily log returns ({rets.index[0]:%Y-%m-%d} to {rets.index[-1]:%Y-%m-%d})",
+        f"     {describe_fit(model)}",
         f"simulation: {args.paths:,} paths, seed {args.seed}",
         "",
     ]
@@ -177,8 +211,8 @@ def run_forecast(args: argparse.Namespace) -> dict:
     files = []
     if not args.no_plots:
         outdir = Path(args.outdir)
-        stem = f"{ticker}_{origin:%Y%m%d}_{args.drift}"
-        title = f"{ticker} GBM ({args.drift} drift), forecast from {origin:%Y-%m-%d}"
+        stem = f"{ticker}_{origin:%Y%m%d}_{args.model}_{args.drift}"
+        title = f"{ticker} {label} ({args.drift} drift), forecast from {origin:%Y-%m-%d}"
         files.append(plots.fan_chart(bands, outdir / f"{stem}_h{H}_fan.png", title,
                                      history=hist.iloc[-2 * H:], paths=paths, marks=horizons))
         for h in horizons:
