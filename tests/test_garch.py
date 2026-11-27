@@ -101,9 +101,30 @@ def test_drifts(returns):
     assert ST.mean() == pytest.approx(100.0 * np.exp(0.05 * H / 252), rel=0.003)
 
 
+def test_variance_cap_prevents_explosion():
+    # a window with one +52% day (AMD, 2016-04-22) fits at the stationarity boundary
+    rng = np.random.default_rng(7)
+    r = rng.standard_t(3.5, 500) * 0.02
+    r[-60] = 0.42
+    m = GARCH().fit(r)
+    p = m.simulate(4.0, 60, 20_000, rng)
+    sd = np.diff(np.log(p), axis=1).std(axis=0)
+    assert np.all(np.isfinite(p))
+    assert np.all(m.sigma2_next_ <= m.max_var_)
+    assert np.log(p[:, -1] / 4.0).std() < m.max_vol_multiple * m.sample_sigma_ * np.sqrt(60) * 2
+    assert sd.max() < 3 * m.max_vol_multiple * m.sample_sigma_
+
+
+def test_cap_does_not_bind_in_normal_conditions(fitted):
+    assert fitted.stationary_
+    assert fitted.sigma2_next_ < 0.25 * fitted.max_var_
+
+
 def test_errors(returns):
     with pytest.raises(ValueError):
         GARCH(dist="skewt")
+    with pytest.raises(ValueError):
+        GARCH(max_vol_multiple=0.5)
     with pytest.raises(ValueError):
         GARCH(drift="momentum")
     with pytest.raises(RuntimeError):

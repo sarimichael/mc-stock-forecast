@@ -126,6 +126,13 @@ class GARCH(Simulator):
 
     The -sigma2/2 correction is exact for normal shocks and a close
     approximation for Student-t at daily volatility levels.
+
+    Safeguard: a window containing an extreme day can put the fit on the
+    stationarity boundary (persistence ~ 1) with very heavy tails, and the
+    simulated variance can then explode on a few paths (seen on AMD in 2016,
+    persistence 1.000, nu ~ 3.4). Simulated daily volatility is therefore
+    capped at ``max_vol_multiple`` times the window's sample volatility.
+    ``stationary_`` records whether the fit had persistence below 0.999.
     """
 
     def __init__(
@@ -134,16 +141,20 @@ class GARCH(Simulator):
         risk_free_rate: float = 0.04,
         dist: str = "t",
         asymmetric: bool = False,
+        max_vol_multiple: float = 5.0,
         periods_per_year: int = TRADING_DAYS_PER_YEAR,
     ):
         if drift not in DRIFTS:
             raise ValueError(f"drift must be one of {DRIFTS}, got {drift!r}")
+        if max_vol_multiple <= 1:
+            raise ValueError("max_vol_multiple must be > 1")
         if dist not in ("t", "normal"):
             raise ValueError(f"dist must be 't' or 'normal', got {dist!r}")
         self.drift = drift
         self.risk_free_rate = float(risk_free_rate)
         self.dist = dist
         self.asymmetric = bool(asymmetric)
+        self.max_vol_multiple = float(max_vol_multiple)
         self.periods_per_year = int(periods_per_year)
 
     # returns are scaled by 100 for the optimizer; parameters are stored unscaled
@@ -176,10 +187,12 @@ class GARCH(Simulator):
         self.beta_ = float(params["beta[1]"])
         self.nu_ = float(params["nu"]) if self.dist == "t" else float("inf")
         self.converged_ = res.convergence_flag == 0
+        self.stationary_ = self.persistence < 0.999
+        self.max_var_ = (self.max_vol_multiple * self.sample_sigma_) ** 2
 
         last_var = float(res.conditional_volatility[-1]) ** 2 / s2
         last_eps = float(x[-1]) / self._SCALE
-        self.sigma2_next_ = self._next_var(last_eps, last_var)
+        self.sigma2_next_ = min(self._next_var(last_eps, last_var), self.max_var_)
         if self.drift == "risk_free":
             self.mu_ = self.risk_free_rate / self.periods_per_year
         elif self.drift == "zero":
@@ -229,7 +242,7 @@ class GARCH(Simulator):
             mean = self.mean_log_return_ if self.mu_ is None else self.mu_ - 0.5 * sigma2
             cum += mean + eps
             out[:, t + 1] = S0 * np.exp(cum)
-            sigma2 = self._next_var(eps, sigma2)
+            sigma2 = np.minimum(self._next_var(eps, sigma2), self.max_var_)
         return out
 
 
