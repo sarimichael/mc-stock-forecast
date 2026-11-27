@@ -34,3 +34,59 @@ def value_at_risk(terminal: np.ndarray, S0: float, level: float = 0.95) -> tuple
         raise ValueError("level must be in (0, 1)")
     loss = S0 - float(np.quantile(np.asarray(terminal), 1.0 - level))
     return loss, loss / S0
+
+
+# --- forecast evaluation (calibration and scoring) ---------------------------
+
+
+def pit(samples: np.ndarray, realized: float) -> float:
+    """Probability integral transform: share of simulated values <= realized.
+
+    For a calibrated forecast, PIT values over many origins are Uniform(0, 1).
+    """
+    return float(np.mean(np.asarray(samples) <= realized))
+
+
+def crps_samples(samples: np.ndarray, realized: float) -> float:
+    """Continuous ranked probability score of an ensemble (lower is better).
+
+    CRPS = E|X - y| - E|X - X'| / 2, computed exactly for the empirical
+    distribution of ``samples`` in O(n log n).
+    """
+    x = np.sort(np.asarray(samples, dtype=float))
+    n = x.size
+    i = np.arange(1, n + 1)
+    return float(np.mean(np.abs(x - realized)) - np.sum((2 * i - n - 1) * x) / n**2)
+
+
+def kupiec_pof(exceedances: int, n: int, p: float) -> tuple[float, float]:
+    """Kupiec proportion-of-failures test for a VaR exceedance rate.
+
+    H0: the true exceedance probability is ``p``. Returns (LR statistic,
+    p-value from chi-square with 1 degree of freedom). Assumes independent
+    observations.
+    """
+    from scipy.stats import chi2
+
+    if n <= 0:
+        return float("nan"), float("nan")
+    x = int(exceedances)
+    phat = x / n
+
+    def loglik(q):
+        a = (n - x) * np.log1p(-q) if x < n else 0.0
+        b = x * np.log(q) if x > 0 else 0.0
+        return a + b
+
+    lr = max(-2.0 * (loglik(p) - loglik(phat)), 0.0)
+    return float(lr), float(chi2.sf(lr, df=1))
+
+
+def central_coverage(pits: np.ndarray, levels: np.ndarray) -> np.ndarray:
+    """Empirical coverage of central intervals implied by PIT values.
+
+    A realized value falls in the central ``level`` interval when
+    |PIT - 0.5| <= level / 2.
+    """
+    d = np.abs(np.asarray(pits)[:, None] - 0.5)
+    return np.mean(d <= np.asarray(levels)[None, :] / 2 + 1e-12, axis=0)
