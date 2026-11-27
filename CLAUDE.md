@@ -9,6 +9,7 @@ distributions, NOT point predictions of direction.
 - NO look-ahead: fit only on data strictly before the forecast date
 - Seeded np.random.Generator everywhere; results reproducible
 - Cache downloads in data/ (gitignored); outputs go to outputs/
-- Default ticker SNDK (trades only from 2025-02-24); comparison tickers MU, WDC.
-  Never splice pre-2016 SanDisk data.
+- Default ticker NVDA (history since 1999). Always use split-adjusted
+  prices: NVDA split 4:1 in 2021 and 10:1 in 2024. Comparison tickers
+  AMD and SMH. Default fit window 500 trading days; horizons 5, 20, 60.
 - Run pytest before every commit; small commits with clear messages
