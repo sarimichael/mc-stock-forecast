@@ -17,6 +17,7 @@ from abc import ABC, abstractmethod
 import numpy as np
 
 DRIFTS = ("historical", "zero", "risk_free")
+MODELS = ("gbm", "garch")
 TRADING_DAYS_PER_YEAR = 252
 
 
@@ -101,3 +102,141 @@ class GBM(Simulator):
     @property
     def annual_drift(self) -> float:
         return self.mu_ * self.periods_per_year
+
+
+class GARCH(Simulator):
+    """GARCH(1,1) (optionally GJR) with Student-t or normal shocks, daily steps.
+
+    Daily log returns are r_t = c_t + eps_t with eps_t = sigma_t * z_t, z_t
+    standardized (unit variance) Student-t or normal, and
+
+        sigma2_{t+1} = omega + (alpha + gamma * 1[eps_t < 0]) * eps_t^2 + beta * sigma2_t
+
+    (gamma = 0 unless ``asymmetric``). Returns are demeaned by their sample
+    mean before the variance model is fit with ``arch`` by maximum
+    likelihood. Simulation starts from the one-step-ahead variance implied
+    by the last fitted variance and residual, and uses only the passed
+    ``rng``.
+
+    The mean c_t follows ``drift`` like GBM:
+
+    - ``"historical"``: c_t = sample mean of log returns.
+    - ``"zero"``: c_t = -sigma2_t / 2, so E[S_{t+1} / S_t] ~= 1.
+    - ``"risk_free"``: c_t = r / 252 - sigma2_t / 2.
+
+    The -sigma2/2 correction is exact for normal shocks and a close
+    approximation for Student-t at daily volatility levels.
+    """
+
+    def __init__(
+        self,
+        drift: str = "historical",
+        risk_free_rate: float = 0.04,
+        dist: str = "t",
+        asymmetric: bool = False,
+        periods_per_year: int = TRADING_DAYS_PER_YEAR,
+    ):
+        if drift not in DRIFTS:
+            raise ValueError(f"drift must be one of {DRIFTS}, got {drift!r}")
+        if dist not in ("t", "normal"):
+            raise ValueError(f"dist must be 't' or 'normal', got {dist!r}")
+        self.drift = drift
+        self.risk_free_rate = float(risk_free_rate)
+        self.dist = dist
+        self.asymmetric = bool(asymmetric)
+        self.periods_per_year = int(periods_per_year)
+
+    # returns are scaled by 100 for the optimizer; parameters are stored unscaled
+    _SCALE = 100.0
+
+    def fit(self, log_returns) -> "GARCH":
+        import warnings
+
+        from arch import arch_model
+
+        r = np.asarray(log_returns, dtype=float)
+        r = r[np.isfinite(r)]
+        if r.size < 50:
+            raise ValueError("need at least 50 finite log returns to fit GARCH")
+        self.n_obs_ = int(r.size)
+        self.mean_log_return_ = float(r.mean())
+        self.sample_sigma_ = float(r.std(ddof=1))
+        x = (r - self.mean_log_return_) * self._SCALE
+
+        am = arch_model(x, mean="Zero", vol="GARCH", p=1, o=int(self.asymmetric), q=1,
+                        dist="t" if self.dist == "t" else "normal", rescale=False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # convergence is recorded in converged_ instead
+            res = am.fit(disp="off", show_warning=False)
+        params = res.params
+        s2 = self._SCALE**2
+        self.omega_ = float(params["omega"]) / s2
+        self.alpha_ = float(params["alpha[1]"])
+        self.gamma_ = float(params["gamma[1]"]) if self.asymmetric else 0.0
+        self.beta_ = float(params["beta[1]"])
+        self.nu_ = float(params["nu"]) if self.dist == "t" else float("inf")
+        self.converged_ = res.convergence_flag == 0
+
+        last_var = float(res.conditional_volatility[-1]) ** 2 / s2
+        last_eps = float(x[-1]) / self._SCALE
+        self.sigma2_next_ = self._next_var(last_eps, last_var)
+        if self.drift == "risk_free":
+            self.mu_ = self.risk_free_rate / self.periods_per_year
+        elif self.drift == "zero":
+            self.mu_ = 0.0
+        else:
+            self.mu_ = None  # historical: constant log-return mean
+        return self
+
+    def _next_var(self, eps, sigma2):
+        return self.omega_ + (self.alpha_ + self.gamma_ * (eps < 0)) * eps**2 + self.beta_ * sigma2
+
+    @property
+    def persistence(self) -> float:
+        """alpha + gamma/2 + beta; below 1 means volatility mean-reverts."""
+        return self.alpha_ + 0.5 * self.gamma_ + self.beta_
+
+    @property
+    def long_run_variance(self) -> float:
+        p = self.persistence
+        return self.omega_ / (1.0 - p) if p < 1 else float("inf")
+
+    @property
+    def annual_volatility(self) -> float:
+        """Annualized next-day conditional volatility."""
+        return float(np.sqrt(self.sigma2_next_ * self.periods_per_year))
+
+    @property
+    def long_run_annual_volatility(self) -> float:
+        return float(np.sqrt(self.long_run_variance * self.periods_per_year))
+
+    def _shocks(self, rng, n):
+        if self.dist == "normal":
+            return rng.standard_normal(n)
+        return rng.standard_t(self.nu_, n) * np.sqrt((self.nu_ - 2.0) / self.nu_)
+
+    def simulate(self, S0: float, horizon: int, n_paths: int, rng: np.random.Generator) -> np.ndarray:
+        if not hasattr(self, "sigma2_next_"):
+            raise RuntimeError("GARCH must be fit() before simulate()")
+        _validate_sim_args(S0, horizon, n_paths, rng)
+        n, H = int(n_paths), int(horizon)
+        out = np.empty((n, H + 1))
+        out[:, 0] = S0
+        sigma2 = np.full(n, self.sigma2_next_)
+        cum = np.zeros(n)
+        for t in range(H):
+            eps = np.sqrt(sigma2) * self._shocks(rng, n)
+            mean = self.mean_log_return_ if self.mu_ is None else self.mu_ - 0.5 * sigma2
+            cum += mean + eps
+            out[:, t + 1] = S0 * np.exp(cum)
+            sigma2 = self._next_var(eps, sigma2)
+        return out
+
+
+def make_simulator(model: str, drift: str = "historical", risk_free_rate: float = 0.04, **kw) -> Simulator:
+    """Build an unfitted simulator by name ("gbm" or "garch")."""
+    if model == "gbm":
+        return GBM(drift=drift, risk_free_rate=risk_free_rate)
+    if model == "garch":
+        return GARCH(drift=drift, risk_free_rate=risk_free_rate, **kw)
+    raise ValueError(f"model must be one of {MODELS}, got {model!r}")
