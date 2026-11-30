@@ -101,7 +101,18 @@ class GBM(Simulator):
 
     @property
     def annual_drift(self) -> float:
+        """Arithmetic drift mu per year (E[S_T] grows at this rate)."""
         return self.mu_ * self.periods_per_year
+
+    @property
+    def annual_log_drift(self) -> float:
+        """Log drift per year (the median price grows at this rate)."""
+        return self.log_drift_ * self.periods_per_year
+
+    @property
+    def drift_standard_error(self) -> float:
+        """Annualized standard error of the sample mean log return (iid approximation)."""
+        return self.sigma_ / np.sqrt(self.n_obs_) * self.periods_per_year
 
 
 class GARCH(Simulator):
@@ -223,6 +234,11 @@ class GARCH(Simulator):
     def annual_volatility(self) -> float:
         """Annualized next-day conditional volatility."""
         return float(np.sqrt(self.sigma2_next_ * self.periods_per_year))
+
+    @property
+    def drift_standard_error(self) -> float:
+        """Annualized standard error of the sample mean log return (iid approximation)."""
+        return self.sample_sigma_ / np.sqrt(self.n_obs_) * self.periods_per_year
 
     @property
     def long_run_annual_volatility(self) -> float:

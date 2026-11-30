@@ -16,7 +16,10 @@ mcf forecast --ticker NVDA --horizon 5 20 60 --paths 10000 --strike 180
 ```
 
 Defaults: ticker NVDA, horizons 5/20/60 trading days, fit on the last 500
-daily log returns, historical drift, seed 42. For each horizon it prints
+daily log returns, historical drift, seed 42. Historical drift is a
+directional view estimated with large error (over 500 days, one standard error
+is roughly ±30-40%/yr for NVDA); the forecast prints that error. `--drift zero`
+or `risk_free` gives a forecast without that view. For each horizon it prints
 percentile bands (5/25/50/75/95) of the price, P(S_T > K) with its Monte Carlo
 standard error, and the 95% Value-at-Risk of holding one share. It writes a fan
 chart and one terminal-price histogram per horizon to `outputs/`. Downloads
@@ -67,10 +70,16 @@ Reported per horizon and model:
 | cov50, cov90 | share of realized prices inside the 25–75 / 5–95 bands | 0.50, 0.90 |
 | VaR95 | share of losses beyond the 95% VaR, all origins | 0.05 |
 | VaR95ind | the same on the non-overlapping origins kupiec_p tests | 0.05 |
-| kupiec_p | Kupiec test that the VaR rate is 5% | > 0.05 |
+| kupiec_p | Kupiec test that the VaR rate is 5% | p-value (see below) |
 | pit_mean, pit_sd | moments of the PIT values; sd above target = bands too narrow | 0.50, 0.289 |
-| ks_p | KS test that PIT values are uniform | > 0.05 |
+| ks_p | KS test that PIT values are uniform | p-value (see below) |
 | CRPS | mean CRPS of S_T / S0, the overall score | lower is better |
+
+A small p-value is evidence of miscalibration; p > 0.05 is only a failure to
+reject, not evidence of calibration. With a 60-day horizon there are only about
+100 non-overlapping NVDA origins, so these tests have little power, and a run
+prints a dozen or more p-values with no multiple-testing adjustment. Read the
+coverage and PIT columns as effect sizes alongside them.
 
 Overlapping forecasts are correlated, so the tests (kupiec_p, ks_p) use only
 origins at least one horizon apart (`n_ind`). For GARCH, the share of

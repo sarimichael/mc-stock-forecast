@@ -87,16 +87,31 @@ def describe_fit(model) -> str:
     if isinstance(model, GARCH):
         nu = f", nu {model.nu_:.1f}" if model.dist == "t" else ""
         conv = "" if model.converged_ else "  [optimizer did not converge]"
-        return (f"next-day vol {model.annual_volatility:.1%}/yr, long-run vol "
-                f"{model.long_run_annual_volatility:.1%}/yr, persistence {model.persistence:.3f}{nu}{conv}")
-    return f"vol {model.annual_volatility:.1%}/yr, drift mu {model.annual_drift:+.1%}/yr"
+        cap = "  [non-stationary fit: volatility capped]" if model.capped_ else ""
+        text = (f"next-day vol {model.annual_volatility:.1%}/yr, long-run vol "
+                f"{model.long_run_annual_volatility:.1%}/yr, persistence {model.persistence:.3f}{nu}{conv}{cap}")
+        if model.drift == "historical":
+            text += (f"\n     log drift {model.mean_log_return_ * model.periods_per_year:+.1%}/yr"
+                     f"{_drift_caveat(model)}")
+        return text
+    text = (f"vol {model.annual_volatility:.1%}/yr, log drift {model.annual_log_drift:+.1%}/yr "
+            f"(arithmetic mu {model.annual_drift:+.1%}/yr)")
+    if model.drift == "historical":
+        text += _drift_caveat(model)
+    return text
+
+
+def _drift_caveat(model) -> str:
+    """Historical drift is an estimate, and a noisy one: say how noisy."""
+    return (f"\n     historical drift is a directional view: 1 s.e. of the fitted drift is "
+            f"±{model.drift_standard_error:.1%}/yr")
 
 
 def format_summary(summary) -> str:
     cols = ["n", "n_indep", "cov50", "cov90", "var_rate", "var_rate_indep", "kupiec_p", "pit_mean", "pit_sd",
             "ks_p", "crps"]
     heads = ["n", "n_ind", "cov50", "cov90", "VaR95", "VaR95ind", "kupiec_p", "pit_mean", "pit_sd", "ks_p", "CRPS"]
-    target = ["", "", "0.50", "0.90", "0.05", "0.05", ">0.05", "0.50", "0.289", ">0.05", "lower"]
+    target = ["", "", "0.50", "0.90", "0.05", "0.05", "(p)", "0.50", "0.289", "(p)", "lower"]
     w = 9
     lw = max(12, int(summary["model"].str.len().max()) + 2)
     lines = []
@@ -146,6 +161,7 @@ def run_backtest_cmd(args: argparse.Namespace) -> dict:
             lines.append(f"  {row['model']:<20} h={int(row['horizon']):>3}d  {row['diff_pct']:+6.1f}%  "
                          f"p = {row['p_value']:.3f}  (n = {int(row['n'])}, HAC lag {int(row['hac_lag'])})")
         lines.append("")
+    n_tests = 2 * len(summary) + (0 if comparison is None else len(comparison))
     flagged = summary.dropna(subset=["nonstationary"]).groupby("model")[["nonstationary", "nonconverged"]].max()
     for m, row in flagged.iterrows():
         if row["nonstationary"] > 0 or row["nonconverged"] > 0:
@@ -155,6 +171,9 @@ def run_backtest_cmd(args: argparse.Namespace) -> dict:
         "cov50/cov90: share of realized prices inside the 25-75 / 5-95 bands. VaR95: share of",
         "losses beyond the 95% VaR over all origins; VaR95ind: the same on the non-overlapping",
         "origins that kupiec_p tests. pit_sd above 0.289 means bands too narrow. CRPS of S_T/S0.",
+        f"kupiec_p / ks_p: a small p is evidence of miscalibration; p > 0.05 is only a failure to",
+        f"reject (power is low with few non-overlapping origins), not evidence of calibration.",
+        f"{n_tests} p-values are shown, none adjusted for multiple testing.",
     ]
 
     outdir = Path(args.outdir)
@@ -165,7 +184,7 @@ def run_backtest_cmd(args: argparse.Namespace) -> dict:
     summary.to_csv(files[1], index=False)
     if not args.no_plots:
         files.append(plots.pit_histograms(records, outdir / f"{stem}_pit.png",
-                                          f"{ticker} PIT histograms (flat = calibrated)"))
+                                          f"{ticker} PIT histograms, all origins (flat = consistent with calibration)"))
         files.append(plots.calibration_curve(records, outdir / f"{stem}_calibration.png",
                                              f"{ticker} interval calibration, window {args.window}"))
     lines.append("")
@@ -224,7 +243,10 @@ def run_forecast(args: argparse.Namespace) -> dict:
     lvl = f"{args.var_level:.0%} VaR (1 share)"
     lines.append(f"  {lvl:<22}"
                  + "".join(f"{f'{results[h]['var']:,.2f} ({results[h]['var_pct']:.1%})':>{colw}}" for h in horizons))
-    lines.append("  (± is the Monte Carlo standard error)")
+    lines.append("  (± is Monte Carlo error only; it excludes parameter and model uncertainty)")
+    if args.asof:
+        lines.append("  prices are split- and dividend-adjusted as of the download date, so S0, the")
+        lines.append("  strike and the VaR are in adjusted units, not the prices traded at the time")
 
     files = []
     if not args.no_plots:

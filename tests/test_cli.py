@@ -136,3 +136,37 @@ def test_backtest_gbm_vs_garch(tmp_path, fake_download, capsys):
     assert "CRPS vs gbm-historical" in out and "garch-historical" in out
     summary = pd.read_csv(next((tmp_path / "out").glob("*_summary.csv")))
     assert set(summary["model"]) == {"gbm-historical", "garch-historical"}
+
+
+def test_forecast_prints_drift_uncertainty_and_mc_caveat(tmp_path, fake_download, capsys):
+    res = run(tmp_path, "--no-plots")
+    out = capsys.readouterr().out
+    m = res["model"]
+    assert "log drift" in out and "arithmetic mu" in out
+    assert f"±{m.drift_standard_error:.1%}/yr" in out
+    assert m.drift_standard_error == pytest.approx(m.sigma_ / np.sqrt(m.n_obs_) * 252)
+    assert "excludes parameter and model uncertainty" in out
+    assert "adjusted units" not in out  # only for --asof
+    run(tmp_path, "--no-plots", "--drift", "zero")
+    assert "directional view" not in capsys.readouterr().out
+
+
+def test_asof_forecast_warns_prices_are_adjusted(tmp_path, fake_download, capsys):
+    run(tmp_path, "--no-plots", "--asof", "2024-06-03")
+    assert "adjusted units" in capsys.readouterr().out
+
+
+def test_garch_forecast_reports_drift_error(tmp_path, fake_download, capsys):
+    res = run(tmp_path, "--no-plots", "--model", "garch", "--horizon", "5")
+    out = capsys.readouterr().out
+    assert f"±{res['model'].drift_standard_error:.1%}/yr" in out
+
+
+def test_backtest_does_not_present_p_above_005_as_a_target(tmp_path, fake_download, capsys):
+    cli.main(["backtest", "--window", "250", "--step", "40", "--paths", "100", "--horizon", "5", "20",
+              "--no-plots", "--cache-dir", str(tmp_path / "data"), "--outdir", str(tmp_path / "out")])
+    out = capsys.readouterr().out
+    assert ">0.05" not in out
+    assert "not evidence of calibration" in out
+    # 2 models x 2 horizons x (Kupiec, KS) + 2 CRPS comparisons
+    assert "10 p-values are shown, none adjusted for multiple testing" in out
