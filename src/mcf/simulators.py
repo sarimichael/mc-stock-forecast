@@ -20,7 +20,7 @@ import pandas as pd
 DRIFTS = ("historical", "zero", "risk_free")
 MODELS = ("gbm", "gbm_t", "jump", "garch", "garch_earn", "fhs", "bootstrap", "block_bootstrap")
 # Later variants: selectable by name, but not part of the study's default model list (which stays frozen).
-VARIANTS = ("garch_pu", "garch_vov")
+VARIANTS = ("garch_pu", "garch_vov", "garch_earn_emp")
 ALL_MODELS = MODELS + VARIANTS
 TRADING_DAYS_PER_YEAR = 252
 
@@ -454,10 +454,17 @@ class GARCH(Simulator):
         self.cap_path_share_ = float(hit.mean())  # share of paths where the cap bound at least once
         return out
 
-    def _run(self, S0: float, z: np.ndarray, jumps=None, omega=None):
+    def _run(self, S0: float, z: np.ndarray, jumps=None, omega=None, event_steps=None, event_draws=None,
+             event_scale: str = "raw", event_values=None):
         """Price paths from unit-variance shocks ``z`` (n, H); returns (paths, cap-hit flag per path).
 
         ``omega`` may be a per-path array (``garch_vov``); default the fitted omega.
+        ``event_steps`` / ``event_draws`` (n, len(event_steps)): on those steps
+        the price moves by the drawn value (times the path's volatility if
+        ``event_scale == "vol"``) instead of the GARCH shock, which still
+        drives the variance recursion (``garch_earn_emp``). With zero /
+        risk_free drift the step's constant makes E[exp(move)] the drift
+        target under the empirical distribution ``event_values``.
         """
         n, H = z.shape
         out = np.empty((n, H + 1))
@@ -466,8 +473,25 @@ class GARCH(Simulator):
         hit = np.zeros(n, dtype=bool)
         cum = np.zeros(n)
         omega = self.omega_ if omega is None else omega
+        events = {} if event_steps is None else {int(s): j for j, s in enumerate(event_steps)}
         for t in range(H):
             eps = np.sqrt(sigma2) * z[:, t]
+            if t in events:
+                scale = np.sqrt(sigma2) if event_scale == "vol" else 1.0
+                move = event_draws[:, events[t]] * scale
+                if self.mu_ is None:
+                    c = self.mean_log_return_
+                else:  # log E[exp(value * scale)] over the empirical values, per path if scaled
+                    s = np.atleast_1d(scale)[:, None]
+                    c = self.mu_ - np.log(np.mean(np.exp(np.asarray(event_values)[None, :] * s), axis=1))
+                    c = c if np.ndim(scale) else float(c[0])
+                cum += c + move
+                out[:, t + 1] = S0 * np.exp(cum)
+                nxt = omega + (self.alpha_ + self.gamma_ * (eps < 0)) * eps**2 + self.beta_ * sigma2
+                if t < H - 1:
+                    hit |= nxt > self.max_var_
+                sigma2 = np.minimum(nxt, self.max_var_)
+                continue
             mean = self.mean_log_return_ if self.mu_ is None else self.mu_ - 0.5 * sigma2
             cum += mean + eps
             if jumps is not None:
@@ -566,6 +590,104 @@ class GARCHEarn(GARCH):
         if self.mu_ is not None:  # zero / risk_free: keep E[S_T] unchanged
             j[:, steps] -= 0.5 * self.jump_var_
         return j
+
+
+class GARCHEarnEmpirical(GARCHEarn):
+    """GARCH-t plus earnings-day moves drawn from the ticker's own past earnings days (``garch_earn_emp``).
+
+    Like ``garch_earn``, the volatility model is ``GARCH`` and nothing changes
+    on ordinary days. On a simulated earnings reaction day the price move is
+    not the GARCH shock plus a normal jump: it is a draw from the ticker's
+    own past earnings-day moves, and the GARCH shock of that day only feeds
+    the variance recursion (so, as in ``garch_earn``, one earnings move does
+    not inflate the simulated volatility afterwards).
+
+    Past moves: every earnings reaction day E on or before the origin (the
+    origin's close is known when the forecast is made) that has at least
+    ``pre_days`` returns before it in ``history`` (the ticker's full,
+    date-indexed log-return history, passed in the constructor). For each,
+    e_E = r_E - mean and s_E = sd of the ``pre_days`` returns strictly before
+    E. Only dates <= the origin are read, so later data cannot leak in.
+
+    - ``scale="raw"``: the move is a draw of e_E as it was.
+    - ``scale="vol"``: the move is u_E * sigma_t, with u_E = e_E / s_E and
+      sigma_t the path's GARCH volatility that day, so a move from a calm
+      era is scaled up in a volatile one and vice versa.
+
+    With ``zero`` / ``risk_free`` drift the day's constant is chosen so
+    that E[exp(move)] equals the drift target under the empirical draws.
+    With fewer than ``min_events`` usable past events the model falls back
+    to ``garch_earn``'s parametric jump. Draws use the shared normals
+    through the inverse empirical CDF, after GARCH's shocks (common random
+    numbers kept).
+    """
+
+    def __init__(self, *args, history=None, scale: str = "vol", min_events: int = 4, pre_days: int = 60, **kw):
+        super().__init__(*args, **kw)
+        if scale not in ("raw", "vol"):
+            raise ValueError("scale must be 'raw' or 'vol'")
+        if history is not None and not isinstance(getattr(history, "index", None), pd.DatetimeIndex):
+            raise ValueError("history must be a log-return Series with a DatetimeIndex")
+        self.history = None if history is None else pd.Series(
+            np.asarray(history, dtype=float), index=pd.DatetimeIndex(history.index).normalize())
+        self.scale, self.min_events, self.pre_days = scale, int(min_events), int(pre_days)
+
+    def fit(self, log_returns) -> "GARCHEarnEmpirical":
+        super().fit(log_returns)
+        self.event_moves_ = np.array([])
+        self.event_z_ = np.array([])
+        self.event_days_used_ = pd.DatetimeIndex([])
+        if self.origin_ is None:
+            self.empirical_ = False
+            return self
+        hist = self.history
+        if hist is None:  # no long history: the window itself
+            hist = pd.Series(np.asarray(log_returns, dtype=float), index=pd.DatetimeIndex(log_returns.index).normalize())
+        hist = hist[hist.index <= self.origin_]  # nothing after the origin, ever
+        hist = hist[np.isfinite(hist.to_numpy())]
+        pos = np.flatnonzero(hist.index.isin(self.earnings_days))
+        moves, zs, used = [], [], []
+        vals = hist.to_numpy()
+        for i in pos:
+            if i < self.pre_days:
+                continue
+            pre = vals[i - self.pre_days:i]
+            s = pre.std(ddof=1)
+            if not s > 0:
+                continue
+            e = vals[i] - pre.mean()
+            moves.append(e)
+            zs.append(e / s)
+            used.append(hist.index[i])
+        self.event_moves_ = np.asarray(moves)
+        self.event_z_ = np.asarray(zs)
+        self.event_days_used_ = pd.DatetimeIndex(used)
+        self.empirical_ = len(moves) >= self.min_events
+        self._sorted_draws = np.sort(self.event_z_ if self.scale == "vol" else self.event_moves_)
+        return self
+
+    @property
+    def n_past_events(self) -> int:
+        return int(self.event_moves_.size)
+
+    def simulate(self, S0: float, horizon: int, n_paths: int, rng: np.random.Generator) -> np.ndarray:
+        if not getattr(self, "empirical_", False):
+            return super().simulate(S0, horizon, n_paths, rng)  # garch_earn fallback
+        if not hasattr(self, "sigma2_next_"):
+            raise RuntimeError("garch_earn_emp must be fit() before simulate()")
+        _validate_sim_args(S0, horizon, n_paths, rng)
+        n, H = int(n_paths), int(horizon)
+        z = self._shocks(rng, n, H)
+        steps = self.event_steps(H)
+        if not steps.size:
+            out, hit = self._run(S0, z)
+            self.cap_path_share_ = float(hit.mean())
+            return out
+        draws = _empirical_draws(self._sorted_draws, rng.standard_normal((n, steps.size)))
+        out, hit = self._run(S0, z, event_steps=steps, event_draws=draws, event_scale=self.scale,
+                             event_values=self._sorted_draws)
+        self.cap_path_share_ = float(hit.mean())
+        return out
 
 
 class FHS(GARCH):
@@ -815,4 +937,6 @@ def make_simulator(model: str, drift: str = "historical", risk_free_rate: float 
         return GARCHParamUncertainty(drift=drift, risk_free_rate=risk_free_rate, **kw)
     if model == "garch_vov":
         return GARCHVolOfVol(drift=drift, risk_free_rate=risk_free_rate, **kw)
+    if model == "garch_earn_emp":
+        return GARCHEarnEmpirical(drift=drift, risk_free_rate=risk_free_rate, **kw)
     raise ValueError(f"model must be one of {ALL_MODELS}, got {model!r}")

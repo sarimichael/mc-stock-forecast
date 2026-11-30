@@ -14,7 +14,7 @@ def returns():
 
 def test_variants_are_named_but_not_in_the_frozen_study_list():
     assert len(MODELS) == 8 and "garch_pu" not in MODELS and "garch_vov" not in MODELS
-    assert set(ALL_MODELS) == set(MODELS) | {"garch_pu", "garch_vov"}
+    assert set(ALL_MODELS) == set(MODELS) | {"garch_pu", "garch_vov", "garch_earn_emp"}
     assert isinstance(make_simulator("garch_pu", drift="zero"), GARCHParamUncertainty)
     assert make_simulator("garch_vov", drift="zero", vov=0.7).vov == 0.7
 

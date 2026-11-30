@@ -453,6 +453,165 @@ SMH beating a zero-drift median during an exceptional run. It is a hindsight eff
 choice, not a width problem a variance model should fix. The vol-of-vol gap is real, but closing
 it by widening every forecast does not pay under a proper scoring rule.
 
+## Earnings weeks with empirical jumps (Stage 4)
+
+`garch_earn` adds a normal jump on earnings days, with its size estimated from the about 8
+reports inside the 500-day window. AMD's 5-day VaR in earnings weeks was still breached 10.2% of
+the time. Stage 4 tries the ticker's own past earnings-day moves instead.
+
+**`garch_earn_emp`:** the volatility model is GARCH-t. On a simulated earnings reaction day the
+price move is **drawn from the ticker's past earnings-day moves**: every reaction day on or before
+the origin with 60 days of history before it (about 4–100 events, not about 8). That day's GARCH
+shock still drives the variance recursion, so one earnings move does not inflate later volatility
+(the same as garch_earn). Two flavours:
+- `raw`: the past move e_E = r_E − (mean of the 60 days before) as it was.
+- `vol`: e_E divided by the sd of the 60 days before it, times the path's GARCH volatility that
+  day, so a move from a calm era is scaled to today's regime.
+
+With zero drift the day's constant makes E[exp(move)] = 1 under the empirical draws. With fewer
+than 4 usable past events the model falls back to garch_earn. Only dates on or before the origin
+are read from the full history. A test rewrites every return after the origin and asserts that
+the fitted events and the simulated paths are unchanged.
+
+**Flavour rule (fixed before running, NVDA and AMD only):** the flavour whose 5-day earnings-week
+VaR breach rate is closest to 5% on average, provided its overall 5-day CRPS is not significantly
+worse than garch_earn's on either ticker.
+
+### Development results (NVDA, AMD)
+
+**h = 5 days, windows with an earnings day** (cov90 target 0.90, VaR95 target 0.05)
+
+| ticker | n_ind | cov90 garch | cov90 garch_earn | cov90 garch_earn_emp_raw | cov90 garch_earn_emp_vol | VaR95 garch | VaR95 garch_earn | VaR95 garch_earn_emp_raw | VaR95 garch_earn_emp_vol |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| NVDA | 96 ⚠ | 0.667 | 0.896 | 0.948 | 0.938 | 0.125 | 0.042 | 0.021 | 0.010 |
+| AMD | 98 ⚠ | 0.653 | 0.847 | 0.816 | 0.857 | 0.194 | 0.102 | 0.122 | 0.112 |
+| **mean** | | **0.660** | **0.871** | **0.882** | **0.897** | **0.159** | **0.072** | **0.072** | **0.061** |
+
+Windows without earnings (mean): garch-zero: cov90 0.910, VaR 0.040; garch_earn-zero: cov90 0.910, VaR 0.040; garch_earn_emp_raw-zero: cov90 0.910, VaR 0.040; garch_earn_emp_vol-zero: cov90 0.910, VaR 0.040
+
+**h = 20 days, windows with an earnings day** (cov90 target 0.90, VaR95 target 0.05)
+
+| ticker | n_ind | cov90 garch | cov90 garch_earn | cov90 garch_earn_emp_raw | cov90 garch_earn_emp_vol | VaR95 garch | VaR95 garch_earn | VaR95 garch_earn_emp_raw | VaR95 garch_earn_emp_vol |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| NVDA | 96 ⚠ | 0.804 | 0.877 | 0.924 | 0.898 | 0.047 | 0.024 | 0.013 | 0.018 |
+| AMD | 98 ⚠ | 0.811 | 0.883 | 0.890 | 0.885 | 0.077 | 0.048 | 0.048 | 0.051 |
+| **mean** | | **0.807** | **0.880** | **0.907** | **0.892** | **0.062** | **0.036** | **0.031** | **0.035** |
+
+Windows without earnings (mean): garch-zero: cov90 0.894, VaR 0.042; garch_earn-zero: cov90 0.894, VaR 0.042; garch_earn_emp_raw-zero: cov90 0.894, VaR 0.042; garch_earn_emp_vol-zero: cov90 0.894, VaR 0.042
+
+**CRPS vs garch_earn-zero, all windows**
+
+| model | h | NVDA | AMD |
+|---|---:|---:|---:|
+| garch-zero | 5 | +0.38% (p=0.204) | +0.64% (p<0.001) |
+| garch-zero | 20 | +0.02% (p=0.954) | +0.15% (p=0.251) |
+| garch-zero | 60 | -0.25% (p=0.456) | -0.19% (p=0.137) |
+| garch_earn_emp_raw-zero | 5 | +0.08% (p=0.617) | +0.17% (p=0.035) |
+| garch_earn_emp_raw-zero | 20 | +0.02% (p=0.919) | +0.07% (p=0.277) |
+| garch_earn_emp_raw-zero | 60 | -0.25% (p=0.250) | -0.06% (p=0.415) |
+| garch_earn_emp_vol-zero | 5 | -0.02% (p=0.924) | +0.09% (p=0.227) |
+| garch_earn_emp_vol-zero | 20 | +0.07% (p=0.734) | +0.12% (p=0.048) |
+| garch_earn_emp_vol-zero | 60 | +0.08% (p=0.728) | +0.14% (p=0.036) |
+
+**CRPS vs garch_earn-zero, earnings windows only**
+
+| model | h | NVDA | AMD |
+|---|---:|---:|---:|
+| garch-zero | 5 | +3.20% (p=0.182) | +8.52% (p=0.001) |
+| garch-zero | 20 | +0.05% (p=0.952) | +0.79% (p=0.205) |
+| garch-zero | 60 | -0.31% (p=0.454) | -0.38% (p=0.133) |
+| garch_earn_emp_raw-zero | 5 | +0.71% (p=0.679) | +2.32% (p=0.038) |
+| garch_earn_emp_raw-zero | 20 | +0.06% (p=0.930) | +0.36% (p=0.237) |
+| garch_earn_emp_raw-zero | 60 | -0.30% (p=0.251) | -0.11% (p=0.413) |
+| garch_earn_emp_vol-zero | 5 | -0.16% (p=0.926) | +1.26% (p=0.267) |
+| garch_earn_emp_vol-zero | 20 | +0.21% (p=0.773) | +0.63% (p=0.049) |
+| garch_earn_emp_vol-zero | 60 | +0.10% (p=0.729) | +0.28% (p=0.033) |
+
+**Choice: `vol`.** Its mean earnings-week VaR breach rate is 6.1% (raw 7.2%), and it is not
+significantly worse than garch_earn at 5 days (NVDA p = 0.92, AMD p = 0.23). raw is significantly
+worse at 5 days on AMD (p = 0.035).
+
+**But it does not fix AMD.** The average hides a split:
+- On NVDA the empirical moves over-correct: 1.0% VaR breaches and cov90 0.938 in earnings weeks
+  (too wide).
+- On AMD, the case this stage was meant to fix, breaches are 11.2%, slightly *worse* than
+  garch_earn's 10.2%.
+
+AMD's past earnings moves, rescaled by the volatility before each one, are not large enough
+relative to its current volatility. Its worst earnings weeks are bigger than its own history
+suggests. Windows without earnings are unchanged by construction (identical to garch).
+
+### Holdout check (run once: `garch_earn_emp`, vol flavour, on the 7 holdout tickers with earnings dates)
+
+The same settings as Stage 1. SPY has no earnings dates and is not included.
+
+**h = 5 days, windows with an earnings day** (cov90 target 0.90, VaR95 target 0.05)
+
+| ticker | n_ind | cov90 garch | cov90 garch_earn | cov90 garch_earn_emp | VaR95 garch | VaR95 garch_earn | VaR95 garch_earn_emp |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| INTC | 97 ⚠ | 0.680 | 0.856 | 0.845 | 0.206 | 0.072 | 0.093 |
+| QCOM | 98 ⚠ | 0.633 | 0.806 | 0.827 | 0.173 | 0.102 | 0.092 |
+| MU | 98 ⚠ | 0.724 | 0.867 | 0.878 | 0.133 | 0.071 | 0.051 |
+| TXN | 98 ⚠ | 0.714 | 0.888 | 0.888 | 0.143 | 0.051 | 0.020 |
+| JPM | 98 ⚠ | 0.745 | 0.847 | 0.847 | 0.102 | 0.061 | 0.071 |
+| KO | 98 ⚠ | 0.745 | 0.878 | 0.898 | 0.112 | 0.061 | 0.051 |
+| XOM | 98 ⚠ | 0.745 | 0.867 | 0.857 | 0.153 | 0.102 | 0.102 |
+| **mean** | | **0.712** | **0.858** | **0.863** | **0.146** | **0.074** | **0.069** |
+
+Windows without earnings (mean): garch-zero: cov90 0.911, VaR 0.042; garch_earn-zero: cov90 0.911, VaR 0.042; garch_earn_emp-zero: cov90 0.911, VaR 0.042
+
+**h = 20 days, windows with an earnings day** (cov90 target 0.90, VaR95 target 0.05)
+
+| ticker | n_ind | cov90 garch | cov90 garch_earn | cov90 garch_earn_emp | VaR95 garch | VaR95 garch_earn | VaR95 garch_earn_emp |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| INTC | 97 ⚠ | 0.812 | 0.861 | 0.863 | 0.093 | 0.077 | 0.070 |
+| QCOM | 98 ⚠ | 0.824 | 0.883 | 0.880 | 0.071 | 0.054 | 0.046 |
+| MU | 98 ⚠ | 0.885 | 0.911 | 0.898 | 0.054 | 0.051 | 0.051 |
+| TXN | 98 ⚠ | 0.872 | 0.911 | 0.911 | 0.048 | 0.028 | 0.028 |
+| JPM | 98 ⚠ | 0.875 | 0.901 | 0.890 | 0.043 | 0.033 | 0.036 |
+| KO | 98 ⚠ | 0.862 | 0.878 | 0.885 | 0.056 | 0.048 | 0.043 |
+| XOM | 98 ⚠ | 0.883 | 0.898 | 0.893 | 0.061 | 0.054 | 0.056 |
+| **mean** | | **0.859** | **0.892** | **0.889** | **0.061** | **0.049** | **0.047** |
+
+Windows without earnings (mean): garch-zero: cov90 0.929, VaR 0.031; garch_earn-zero: cov90 0.929, VaR 0.031; garch_earn_emp-zero: cov90 0.929, VaR 0.031
+
+**CRPS vs garch_earn-zero, all windows**
+
+| model | h | INTC | QCOM | MU | TXN | JPM | KO | XOM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| garch-zero | 5 | +1.01% (p<0.001) | +0.67% (p=0.004) | +0.27% (p=0.048) | +0.29% (p=0.191) | +0.16% (p=0.064) | +0.08% (p=0.702) | +0.10% (p=0.301) |
+| garch-zero | 20 | +0.40% (p=0.120) | +0.27% (p=0.267) | -0.21% (p=0.090) | -0.13% (p=0.526) | +0.05% (p=0.391) | -0.25% (p=0.228) | -0.05% (p=0.481) |
+| garch-zero | 60 | -0.14% (p=0.588) | -0.23% (p=0.243) | -0.07% (p=0.570) | -0.49% (p=0.050) | -0.02% (p=0.705) | -0.35% (p=0.136) | -0.14% (p=0.092) |
+| garch_earn_emp-zero | 5 | +0.08% (p=0.570) | +0.04% (p=0.828) | +0.10% (p=0.223) | +0.01% (p=0.912) | +0.11% (p=0.182) | -0.13% (p=0.360) | -0.01% (p=0.929) |
+| garch_earn_emp-zero | 20 | +0.05% (p=0.778) | +0.02% (p=0.909) | -0.01% (p=0.914) | -0.10% (p=0.403) | +0.19% (p=0.003) | -0.23% (p=0.143) | +0.01% (p=0.913) |
+| garch_earn_emp-zero | 60 | +0.22% (p=0.041) | +0.10% (p=0.417) | +0.18% (p=0.069) | +0.01% (p=0.946) | +0.17% (p=0.013) | -0.03% (p=0.865) | +0.01% (p=0.798) |
+
+**CRPS vs garch_earn-zero, earnings windows only**
+
+| model | h | INTC | QCOM | MU | TXN | JPM | KO | XOM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| garch-zero | 5 | +7.27% (p=0.003) | +5.25% (p=0.001) | +2.51% (p=0.030) | +2.45% (p=0.185) | +1.69% (p=0.042) | +0.69% (p=0.665) | +1.01% (p=0.443) |
+| garch-zero | 20 | +1.11% (p=0.113) | +0.79% (p=0.225) | -0.67% (p=0.097) | -0.37% (p=0.549) | +0.17% (p=0.419) | -0.74% (p=0.194) | -0.17% (p=0.522) |
+| garch-zero | 60 | -0.16% (p=0.587) | -0.26% (p=0.243) | -0.08% (p=0.567) | -0.56% (p=0.050) | -0.02% (p=0.703) | -0.40% (p=0.133) | -0.16% (p=0.092) |
+| garch_earn_emp-zero | 5 | +0.60% (p=0.621) | +0.28% (p=0.811) | +0.94% (p=0.265) | +0.10% (p=0.919) | +1.15% (p=0.117) | -1.15% (p=0.318) | -0.05% (p=0.945) |
+| garch_earn_emp-zero | 20 | +0.13% (p=0.775) | +0.05% (p=0.910) | -0.03% (p=0.924) | -0.29% (p=0.401) | +0.63% (p=0.009) | -0.70% (p=0.099) | +0.02% (p=0.917) |
+| garch_earn_emp-zero | 60 | +0.25% (p=0.038) | +0.11% (p=0.419) | +0.20% (p=0.069) | +0.01% (p=0.946) | +0.18% (p=0.013) | -0.03% (p=0.863) | +0.01% (p=0.797) |
+
+**Verdict: no improvement over garch_earn, so it stays an optional model.**
+- **Earnings weeks, 5 days:** cov90 0.858 → 0.863 and VaR breaches 7.4% → 6.9% on average. That
+  is within noise, and per ticker it splits both ways: better on QCOM, MU, KO and TXN (TXN now too
+  conservative at 2.0%), worse on INTC (7.2% → 9.3%) and JPM.
+- **CRPS:** no 5-day difference on any ticker (all p > 0.18). It is slightly but significantly
+  worse at 20 or 60 days on INTC and JPM (+0.2%).
+
+**What Stage 4 shows about earnings risk.** Both approaches take the earnings-week 90% band from
+about 0.71 to about 0.86 and roughly halve VaR breaches. Neither gets the 95% VaR breach rate down
+to 5%: it is about 7% on the holdout, 10–11% on AMD. Drawing from 25 years of a ticker's own
+reports instead of about 8 does not close the gap. The remaining shortfall is not about estimating
+the jump size better; earnings-week tails are fatter than any single ticker's past says. Every
+earnings subgroup rests on 96–98 independent windows (⚠), so a 7% breach rate is about 7 breaches
+out of 98.
+
 ## Decisions made
 
 - Bootstrap is two model names: `bootstrap` (iid) and `block_bootstrap` (stationary bootstrap of Politis & Romano, geometric block lengths). Default mean block length is round(n^(1/3)) of the fit window (8 for 500 days), set with `--block-size`.
