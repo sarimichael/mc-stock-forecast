@@ -170,3 +170,12 @@ def test_backtest_does_not_present_p_above_005_as_a_target(tmp_path, fake_downlo
     assert "not evidence of calibration" in out
     # 2 models x 2 horizons x (Kupiec, KS) + 2 CRPS comparisons
     assert "10 p-values are shown, none adjusted for multiple testing" in out
+
+
+@pytest.mark.parametrize("model", ["bootstrap", "block_bootstrap"])
+def test_forecast_with_bootstrap(tmp_path, fake_download, capsys, model):
+    res = run(tmp_path, "--no-plots", "--model", model, "--block-size", "6", "--horizon", "5", "20")
+    out = capsys.readouterr().out
+    assert "bootstrap" in out and "p50" in out
+    if model == "block_bootstrap":
+        assert res["model"].block_size_ == 6 and "mean block 6 days" in out

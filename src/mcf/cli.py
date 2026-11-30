@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from mcf import backtest, data, metrics, plots
-from mcf.simulators import DRIFTS, GARCH, MODELS, make_simulator
+from mcf.simulators import DRIFTS, GARCH, MODELS, Bootstrap, make_simulator
 
 DEFAULT_TICKER = "NVDA"
 DEFAULT_HORIZONS = (5, 20, 60)
@@ -46,7 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--ticker", default=DEFAULT_TICKER)
     b.add_argument("--horizon", type=int, nargs="+", default=list(DEFAULT_HORIZONS),
                    help="trading days ahead; one or more (default 5 20 60)")
-    b.add_argument("--model", choices=MODELS, nargs="+", default=list(MODELS),
+    b.add_argument("--model", choices=MODELS, nargs="+", default=["gbm", "garch"],
                    help="simulators to compare (default: gbm garch)")
     b.add_argument("--drift", choices=DRIFTS, nargs="+", default=["historical"],
                    help="drift variants to compare (default: historical)")
@@ -66,21 +66,40 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _add_garch_options(p: argparse.ArgumentParser) -> None:
-    g = p.add_argument_group("GARCH options")
+    g = p.add_argument_group("model options")
     g.add_argument("--dist", choices=("t", "normal"), default="t", help="GARCH shock distribution (default t)")
     g.add_argument("--asymmetric", action="store_true",
                    help="GJR-GARCH: negative shocks raise volatility more than positive ones")
+    g.add_argument("--block-size", type=float, default=None,
+                   help="block_bootstrap mean block length in days (default: round(window^(1/3)))")
+
+
+GARCH_FAMILY = ("garch",)
+
+
+def model_kwargs(model: str, args: argparse.Namespace) -> dict:
+    """Constructor options from the command line that apply to ``model``."""
+    if model in GARCH_FAMILY:
+        return {"dist": args.dist, "asymmetric": args.asymmetric}
+    if model == "block_bootstrap" and getattr(args, "block_size", None) is not None:
+        return {"block_size": args.block_size}
+    return {}
 
 
 def _factory(model: str, drift: str, args: argparse.Namespace):
-    kw = {"dist": args.dist, "asymmetric": args.asymmetric} if model == "garch" else {}
+    kw = model_kwargs(model, args)
     return lambda: make_simulator(model, drift=drift, risk_free_rate=args.risk_free, **kw)
 
 
 def model_label(model: str, args: argparse.Namespace) -> str:
-    if model == "gbm":
-        return "GBM"
-    return f"{'GJR-' if args.asymmetric else ''}GARCH(1,1)-{args.dist}"
+    garch = f"{'GJR-' if args.asymmetric else ''}GARCH(1,1)-{args.dist}"
+    labels = {
+        "gbm": "GBM",
+        "garch": garch,
+        "bootstrap": "iid bootstrap",
+        "block_bootstrap": "stationary block bootstrap",
+    }
+    return labels[model]
 
 
 def describe_fit(model) -> str:
@@ -93,6 +112,14 @@ def describe_fit(model) -> str:
         if model.drift == "historical":
             text += (f"\n     log drift {model.mean_log_return_ * model.periods_per_year:+.1%}/yr"
                      f"{_drift_caveat(model)}")
+        return text
+    if isinstance(model, Bootstrap):
+        kind = (f"stationary bootstrap, mean block {model.block_size_:g} days" if model.block
+                else "iid bootstrap")
+        text = (f"{kind} of {model.n_obs_} returns: vol {model.annual_volatility:.1%}/yr, "
+                f"log drift {model.annual_log_drift:+.1%}/yr")
+        if model.drift == "historical":
+            text += _drift_caveat(model)
         return text
     text = (f"vol {model.annual_volatility:.1%}/yr, log drift {model.annual_log_drift:+.1%}/yr "
             f"(arithmetic mu {model.annual_drift:+.1%}/yr)")

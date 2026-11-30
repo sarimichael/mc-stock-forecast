@@ -46,6 +46,11 @@ cache), `--no-plots`.
   for those fits only, simulated daily volatility is capped at 5x the fit
   window's sample volatility. Stationary fits are never capped. The backtest
   records which fits were non-stationary or did not converge.
+- **bootstrap**: iid resampling of the fit window's daily log returns (keeps
+  their fat tails and skew, not their volatility clustering).
+- **block_bootstrap**: stationary block bootstrap (Politis & Romano) of the
+  window returns, geometric block lengths with mean `--block-size` (default
+  round(window^(1/3)), 8 days for 500), so short-range clustering is kept.
 
 ## Backtest
 

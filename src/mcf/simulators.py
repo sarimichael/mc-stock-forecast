@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 import numpy as np
 
 DRIFTS = ("historical", "zero", "risk_free")
-MODELS = ("gbm", "garch")
+MODELS = ("gbm", "garch", "bootstrap", "block_bootstrap")
 TRADING_DAYS_PER_YEAR = 252
 
 
@@ -38,6 +38,29 @@ def _validate_sim_args(S0, horizon, n_paths, rng) -> None:
         raise ValueError(f"n_paths must be a positive integer, got {n_paths!r}")
     if not isinstance(rng, np.random.Generator):
         raise TypeError("rng must be a seeded np.random.Generator (np.random.default_rng(seed))")
+
+
+def _drift_constant(drift: str, risk_free_rate: float, periods_per_year: int, mgf_minus_mean: float) -> float:
+    """Per-step log drift c for a resampled, demeaned shock X with E[exp(X)] = ``mgf_minus_mean``.
+
+    ``zero`` makes E[exp(c + X)] = 1; ``risk_free`` makes it exp(r / periods_per_year).
+    """
+    target = 0.0 if drift == "zero" else risk_free_rate / periods_per_year
+    return target - float(np.log(mgf_minus_mean))
+
+
+def _empirical_draws(sorted_values: np.ndarray, z: np.ndarray) -> np.ndarray:
+    """iid draws from the empirical distribution of ``sorted_values``, driven by standard normals.
+
+    floor(Phi(z) * n) is uniform on 0..n-1 when z ~ N(0, 1), so this is an
+    exact iid bootstrap; using the shared normals keeps common random
+    numbers with the parametric models.
+    """
+    from scipy.special import ndtr
+
+    n = sorted_values.size
+    idx = np.minimum((ndtr(z) * n).astype(np.int64), n - 1)
+    return sorted_values[idx]
 
 
 class GBM(Simulator):
@@ -278,6 +301,93 @@ class GARCH(Simulator):
         return out
 
 
+class Bootstrap(Simulator):
+    """Resample the fit window's daily log returns.
+
+    - ``block=False``: iid bootstrap; every step draws one window return
+      uniformly at random. Keeps the window's fat tails and skew but no
+      volatility clustering.
+    - ``block=True``: stationary bootstrap (Politis & Romano 1994). Paths
+      are built from blocks of consecutive window returns with geometric
+      lengths of mean ``block_size`` (default round(n^(1/3))), wrapping
+      around the window's end, so short-range clustering is kept.
+
+    ``drift``: ``"historical"`` resamples the raw returns; ``"zero"`` and
+    ``"risk_free"`` resample demeaned returns plus a constant chosen so that
+    E[exp(step)] is 1 (or exp(r / 252)) under the window's empirical
+    distribution: an exact martingale for the iid bootstrap.
+    """
+
+    def __init__(self, drift: str = "historical", risk_free_rate: float = 0.04, block: bool = False,
+                 block_size: float | None = None, periods_per_year: int = TRADING_DAYS_PER_YEAR):
+        if drift not in DRIFTS:
+            raise ValueError(f"drift must be one of {DRIFTS}, got {drift!r}")
+        if block_size is not None and not block_size >= 1:
+            raise ValueError("block_size must be >= 1")
+        self.drift = drift
+        self.risk_free_rate = float(risk_free_rate)
+        self.block = bool(block)
+        self.block_size = None if block_size is None else float(block_size)
+        self.periods_per_year = int(periods_per_year)
+
+    def fit(self, log_returns) -> "Bootstrap":
+        r = np.asarray(log_returns, dtype=float)
+        r = r[np.isfinite(r)]
+        if r.size < 20:
+            raise ValueError("need at least 20 finite log returns to bootstrap")
+        self.n_obs_ = int(r.size)
+        self.mean_log_return_ = float(r.mean())
+        self.sigma_ = float(r.std(ddof=1))
+        if self.drift == "historical":
+            self.returns_ = r.copy()
+        else:
+            x = r - self.mean_log_return_
+            self.returns_ = x + _drift_constant(self.drift, self.risk_free_rate, self.periods_per_year,
+                                                np.mean(np.exp(x)))
+        self.sorted_returns_ = np.sort(self.returns_)
+        self.block_size_ = (self.block_size if self.block_size is not None
+                            else float(max(1, round(self.n_obs_ ** (1 / 3)))))
+        return self
+
+    def _block_indices(self, rng, n, H):
+        m = self.n_obs_
+        p_new = 1.0 / self.block_size_
+        starts = rng.integers(0, m, size=(n, H))
+        new = rng.random((n, H)) < p_new
+        new[:, 0] = True
+        idx = np.empty((n, H), dtype=np.int64)
+        idx[:, 0] = starts[:, 0]
+        for t in range(1, H):
+            idx[:, t] = np.where(new[:, t], starts[:, t], (idx[:, t - 1] + 1) % m)
+        return idx
+
+    def simulate(self, S0: float, horizon: int, n_paths: int, rng: np.random.Generator) -> np.ndarray:
+        if not hasattr(self, "returns_"):
+            raise RuntimeError("Bootstrap must be fit() before simulate()")
+        _validate_sim_args(S0, horizon, n_paths, rng)
+        n, H = int(n_paths), int(horizon)
+        if self.block:
+            steps = self.returns_[self._block_indices(rng, n, H)]
+        else:
+            steps = _empirical_draws(self.sorted_returns_, rng.standard_normal((n, H)))
+        out = np.empty((n, H + 1))
+        out[:, 0] = S0
+        out[:, 1:] = S0 * np.exp(np.cumsum(steps, axis=1))
+        return out
+
+    @property
+    def annual_volatility(self) -> float:
+        return self.sigma_ * np.sqrt(self.periods_per_year)
+
+    @property
+    def annual_log_drift(self) -> float:
+        return float(self.returns_.mean()) * self.periods_per_year
+
+    @property
+    def drift_standard_error(self) -> float:
+        return self.sigma_ / np.sqrt(self.n_obs_) * self.periods_per_year
+
+
 def make_simulator(model: str, drift: str = "historical", risk_free_rate: float = 0.04, **kw) -> Simulator:
     """Build an unfitted simulator by name ("gbm" or "garch").
 
@@ -288,4 +398,8 @@ def make_simulator(model: str, drift: str = "historical", risk_free_rate: float 
         return GBM(drift=drift, risk_free_rate=risk_free_rate, **kw)
     if model == "garch":
         return GARCH(drift=drift, risk_free_rate=risk_free_rate, **kw)
+    if model == "bootstrap":
+        return Bootstrap(drift=drift, risk_free_rate=risk_free_rate, block=False, **kw)
+    if model == "block_bootstrap":
+        return Bootstrap(drift=drift, risk_free_rate=risk_free_rate, block=True, **kw)
     raise ValueError(f"model must be one of {MODELS}, got {model!r}")
