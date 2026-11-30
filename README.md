@@ -38,9 +38,11 @@ cache), `--no-plots`.
 - **garch**: GARCH(1,1) with Student-t shocks (`--dist normal` for Gaussian,
   `--asymmetric` for GJR, where drops raise volatility more than rallies).
   Volatility starts from its current level and mean-reverts toward the
-  long-run level. Simulated daily volatility is capped at 5x the fit window's
-  sample volatility, because windows with an extreme day can fit at the
-  stationarity boundary and blow up a few paths.
+  long-run level. Fits at the stationarity boundary (persistence >= 0.999,
+  which windows with one extreme day can produce) can blow up a few paths, so
+  for those fits only, simulated daily volatility is capped at 5x the fit
+  window's sample volatility. Stationary fits are never capped. The backtest
+  records which fits were non-stationary or did not converge.
 
 ## Backtest
 

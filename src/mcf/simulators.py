@@ -130,9 +130,13 @@ class GARCH(Simulator):
     Safeguard: a window containing an extreme day can put the fit on the
     stationarity boundary (persistence ~ 1) with very heavy tails, and the
     simulated variance can then explode on a few paths (seen on AMD in 2016,
-    persistence 1.000, nu ~ 3.4). Simulated daily volatility is therefore
-    capped at ``max_vol_multiple`` times the window's sample volatility.
-    ``stationary_`` records whether the fit had persistence below 0.999.
+    persistence 1.000, nu ~ 3.4). For such non-stationary fits only
+    (persistence >= 0.999, recorded as ``stationary_ = False``), simulated
+    daily volatility is capped at ``max_vol_multiple`` times the window's
+    sample volatility. Stationary fits are never capped: their variance
+    mean-reverts, and a cap there would cut the tails exactly after crash
+    days (NVDA 2020-03-16: the 60-day 1% quantile moved by 0.47 log points).
+    ``capped_`` records whether the cap is active for this fit.
     """
 
     def __init__(
@@ -146,7 +150,7 @@ class GARCH(Simulator):
     ):
         if drift not in DRIFTS:
             raise ValueError(f"drift must be one of {DRIFTS}, got {drift!r}")
-        if max_vol_multiple <= 1:
+        if not max_vol_multiple > 1:  # also rejects NaN
             raise ValueError("max_vol_multiple must be > 1")
         if dist not in ("t", "normal"):
             raise ValueError(f"dist must be 't' or 'normal', got {dist!r}")
@@ -188,7 +192,8 @@ class GARCH(Simulator):
         self.nu_ = float(params["nu"]) if self.dist == "t" else float("inf")
         self.converged_ = res.convergence_flag == 0
         self.stationary_ = self.persistence < 0.999
-        self.max_var_ = (self.max_vol_multiple * self.sample_sigma_) ** 2
+        self.capped_ = not self.stationary_
+        self.max_var_ = (self.max_vol_multiple * self.sample_sigma_) ** 2 if self.capped_ else float("inf")
 
         last_var = float(res.conditional_volatility[-1]) ** 2 / s2
         last_eps = float(x[-1]) / self._SCALE

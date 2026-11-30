@@ -101,23 +101,60 @@ def test_drifts(returns):
     assert ST.mean() == pytest.approx(100.0 * np.exp(0.05 * H / 252), rel=0.003)
 
 
-def test_variance_cap_prevents_explosion():
-    # a window with one +52% day (AMD, 2016-04-22) fits at the stationarity boundary
-    rng = np.random.default_rng(7)
-    r = rng.standard_t(3.5, 500) * 0.02
-    r[-60] = 0.42
-    m = GARCH().fit(r)
-    p = m.simulate(4.0, 60, 20_000, rng)
-    sd = np.diff(np.log(p), axis=1).std(axis=0)
-    assert np.all(np.isfinite(p))
-    assert np.all(m.sigma2_next_ <= m.max_var_)
-    assert np.log(p[:, -1] / 4.0).std() < m.max_vol_multiple * m.sample_sigma_ * np.sqrt(60) * 2
-    assert sd.max() < 3 * m.max_vol_multiple * m.sample_sigma_
+def _set_params(m, omega, alpha, beta, nu, gamma=0.0, last_var=None, last_eps=0.0):
+    """Overwrite a fitted model's parameters and recompute the derived state."""
+    m.omega_, m.alpha_, m.beta_, m.nu_, m.gamma_ = omega, alpha, beta, nu, gamma
+    m.stationary_ = m.persistence < 0.999
+    m.capped_ = not m.stationary_
+    m.max_var_ = (m.max_vol_multiple * m.sample_sigma_) ** 2 if m.capped_ else float("inf")
+    last_var = m.sample_sigma_**2 if last_var is None else last_var
+    m.sigma2_next_ = min(m._next_var(last_eps, last_var), m.max_var_)
+    return m
+
+
+def _uncapped(m, *args):
+    cap = m.max_var_
+    m.max_var_ = float("inf")
+    try:
+        return m.simulate(*args)
+    finally:
+        m.max_var_ = cap
+
+
+def test_variance_cap_binds_on_boundary_fit():
+    # persistence 1.0 with nu ~ 3.4 (as for AMD in 2016): variance can explode on some paths
+    r = np.random.default_rng(7).standard_normal(500) * 0.02
+    m = _set_params(GARCH().fit(r), omega=1e-6, alpha=0.2, beta=0.8, nu=3.4)
+    assert not m.stationary_ and m.capped_ and np.isfinite(m.max_var_)
+    capped = m.simulate(4.0, 60, 20_000, np.random.default_rng(8))
+    free = _uncapped(m, 4.0, 60, 20_000, np.random.default_rng(8))
+    assert not np.array_equal(capped, free)  # the cap is actually exercised
+    lc = np.log(capped[:, -1] / 4.0)
+    assert np.all(np.isfinite(capped))
+    assert lc.std() < np.log(free[:, -1] / 4.0).std()
+    assert np.abs(np.diff(np.log(capped), axis=1)).max() < 60 * m.max_vol_multiple * m.sample_sigma_
+
+
+def test_cap_does_not_truncate_stationary_fit_after_crash():
+    # stationary GJR fit, last day -20%: the forecast must keep its full post-crash tail
+    r = garch_returns(n=1500, omega=2e-6, alpha=0.04, gamma=0.12, beta=0.85, nu=6.0, seed=0)
+    r[-1] = -0.20
+    m = GARCH(asymmetric=True).fit(r)
+    assert m.stationary_ and not m.capped_
+    assert m.sigma2_next_ > (m.max_vol_multiple * m.sample_sigma_) ** 2  # the old cap would have bound
+    a = m.simulate(100.0, 20, 5000, np.random.default_rng(2))
+    b = _uncapped(m, 100.0, 20, 5000, np.random.default_rng(2))
+    np.testing.assert_array_equal(a, b)
 
 
 def test_cap_does_not_bind_in_normal_conditions(fitted):
-    assert fitted.stationary_
-    assert fitted.sigma2_next_ < 0.25 * fitted.max_var_
+    assert fitted.stationary_ and not fitted.capped_
+    assert fitted.max_var_ == float("inf")
+
+
+def test_rejects_nan_cap():
+    with pytest.raises(ValueError):
+        GARCH(max_vol_multiple=float("nan"))
 
 
 def test_errors(returns):
