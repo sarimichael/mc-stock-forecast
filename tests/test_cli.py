@@ -203,7 +203,7 @@ def test_forecast_with_fhs(tmp_path, fake_download, capsys):
 def test_all_models_available_in_cli():
     from mcf.simulators import MODELS
 
-    assert set(MODELS) == {"gbm", "gbm_t", "jump", "garch", "fhs", "bootstrap", "block_bootstrap"}
+    assert set(MODELS) == {"gbm", "gbm_t", "jump", "garch", "garch_earn", "fhs", "bootstrap", "block_bootstrap"}
     for m in MODELS:
         assert parse("--model", m).model == m
 
@@ -230,3 +230,32 @@ def test_study_command_smoke(tmp_path, fake_download, monkeypatch, capsys):
     # sensitivity runs start on the main run's origin grid
     a, b = res["records"][("NVDA", 100)], res["records"][("NVDA", 200)]
     assert set(b["origin_idx"]) <= set(a["origin_idx"])
+
+
+def test_forecast_with_garch_earn(tmp_path, fake_download, monkeypatch, capsys):
+    from mcf import data
+
+    days = pd.bdate_range("2022-01-03", periods=800)
+
+    def fake_earnings(t):
+        ann = days[20::63].append(pd.DatetimeIndex([days[-1] + pd.Timedelta(days=10)]))  # one scheduled ahead
+        return pd.DataFrame({"date": ann.strftime("%Y-%m-%d"), "time": "16:05"})
+
+    monkeypatch.setattr(data, "_download_earnings", fake_earnings)
+    res = run(tmp_path, "--no-plots", "--model", "garch_earn", "--horizon", "5", "20")
+    out = capsys.readouterr().out
+    m = res["model"]
+    assert "earnings jumps" in out and "earnings jump ±" in out
+    assert m.n_events_ >= 7 and m.event_steps(20).size == 1  # the scheduled date falls inside 20 days
+
+
+def test_garch_earn_without_earnings_data_warns(tmp_path, fake_download, monkeypatch, capsys):
+    from mcf import data
+
+    def broken(t):
+        raise ValueError("no data")
+
+    monkeypatch.setattr(data, "_download_earnings", broken)
+    with pytest.warns(UserWarning, match="without earnings jumps"):
+        res = run(tmp_path, "--no-plots", "--model", "garch_earn", "--ticker", "SMH", "--horizon", "5")
+    assert res["model"].n_events_ == 0

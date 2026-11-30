@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from mcf import backtest, data, metrics, plots
-from mcf.simulators import DRIFTS, FHS, GARCH, GBMT, MODELS, Bootstrap, MertonJump, make_simulator
+from mcf.simulators import DRIFTS, FHS, GARCH, GBMT, MODELS, Bootstrap, GARCHEarn, MertonJump, make_simulator
 
 DEFAULT_TICKER = "NVDA"
 DEFAULT_HORIZONS = (5, 20, 60)
@@ -94,11 +94,27 @@ def _add_garch_options(p: argparse.ArgumentParser) -> None:
                    help="block_bootstrap mean block length in days (default: round(window^(1/3)))")
 
 
-GARCH_FAMILY = ("garch", "fhs")
+GARCH_FAMILY = ("garch", "garch_earn", "fhs")
 
 
-def model_kwargs(model: str, args: argparse.Namespace) -> dict:
-    """Constructor options from the command line that apply to ``model``."""
+def earnings_context(ticker: str, prices, cache_dir) -> dict:
+    """Earnings reaction days and trading calendar for ``garch_earn`` (no events if no dates exist)."""
+    import warnings
+
+    try:
+        ann = data.load_earnings_dates(ticker, cache_dir=cache_dir)
+    except Exception as exc:
+        warnings.warn(f"{ticker}: no earnings dates ({exc}); garch_earn runs without earnings jumps")
+        return {"earnings_days": pd.DatetimeIndex([]), "trading_days": prices.index}
+    # announcements after the last close map onto weekdays beyond it
+    cal = prices.index.append(pd.bdate_range(prices.index[-1] + pd.Timedelta(days=1), periods=400))
+    return {"earnings_days": data.earnings_reaction_days(ann, cal), "trading_days": prices.index}
+
+
+def model_kwargs(model: str, args: argparse.Namespace, context: dict | None = None) -> dict:
+    """Constructor options from the command line (and earnings context) that apply to ``model``."""
+    if model == "garch_earn":
+        return {"dist": args.dist, "asymmetric": args.asymmetric, **(context or {})}
     if model in GARCH_FAMILY:
         return {"dist": args.dist, "asymmetric": args.asymmetric}
     if model == "block_bootstrap" and getattr(args, "block_size", None) is not None:
@@ -106,8 +122,8 @@ def model_kwargs(model: str, args: argparse.Namespace) -> dict:
     return {}
 
 
-def _factory(model: str, drift: str, args: argparse.Namespace):
-    kw = model_kwargs(model, args)
+def _factory(model: str, drift: str, args: argparse.Namespace, context: dict | None = None):
+    kw = model_kwargs(model, args, context)
     return lambda: make_simulator(model, drift=drift, risk_free_rate=args.risk_free, **kw)
 
 
@@ -118,6 +134,7 @@ def model_label(model: str, args: argparse.Namespace) -> str:
         "gbm_t": "GBM-t",
         "jump": "Merton jump-diffusion",
         "garch": garch,
+        "garch_earn": f"{garch} + earnings jumps",
         "fhs": f"FHS ({garch} volatility, bootstrapped residuals)",
         "bootstrap": "iid bootstrap",
         "block_bootstrap": "stationary block bootstrap",
@@ -132,6 +149,9 @@ def describe_fit(model) -> str:
         cap = "  [non-stationary fit]" if not model.stationary_ else ""
         text = (f"next-day vol {model.annual_volatility:.1%}/yr, long-run vol "
                 f"{model.long_run_annual_volatility:.1%}/yr, persistence {model.persistence:.3f}{nu}{conv}{cap}")
+        if isinstance(model, GARCHEarn):
+            text += (f"\n     earnings jump ±{model.jump_vol:.1%} (from {model.n_events_} earnings days in the "
+                     "fit window)")
         if isinstance(model, FHS):
             text += f"\n     shocks resampled from {model.residuals_.size} standardized residuals"
         if model.drift == "historical":
@@ -200,7 +220,8 @@ def run_backtest_cmd(args: argparse.Namespace) -> dict:
     ticker = args.ticker.upper()
     prices = data.load_prices(ticker, cache_dir=args.cache_dir, refresh=args.refresh)
     data.log_returns(prices)  # one pass of the gap / split / length checks on the full history
-    models = {f"{m}-{d}": _factory(m, d, args) for m in args.model for d in args.drift}
+    ctx = earnings_context(ticker, prices, args.cache_dir) if "garch_earn" in args.model else None
+    models = {f"{m}-{d}": _factory(m, d, args, ctx) for m in args.model for d in args.drift}
     records = backtest.run_backtest(prices, models, horizons=args.horizon, window=args.window,
                                     step=args.step, n_paths=args.paths, seed=args.seed,
                                     start=args.start, end=args.end)
@@ -263,7 +284,8 @@ def _study_job(ticker: str, window: int, start, opts: dict) -> pd.DataFrame:
     args = argparse.Namespace(**opts)
     warnings.simplefilter("ignore")
     prices = data.load_prices(ticker, cache_dir=args.cache_dir)
-    models = {f"{m}-{d}": _factory(m, d, args) for m in args.model for d in args.drift}
+    ctx = earnings_context(ticker, prices, args.cache_dir) if "garch_earn" in args.model else None
+    models = {f"{m}-{d}": _factory(m, d, args, ctx) for m in args.model for d in args.drift}
     rec = backtest.run_backtest(prices, models, horizons=args.horizon, window=window, step=args.step,
                                 n_paths=args.paths, seed=args.seed, start=start)
     rec.insert(0, "ticker", ticker)
@@ -485,7 +507,8 @@ def run_forecast(args: argparse.Namespace) -> dict:
     origin = hist.index[-1]
     S0 = float(hist.iloc[-1])
     rets = data.log_returns(hist, window=args.window or None)
-    model = _factory(args.model, args.drift, args)().fit(rets)
+    ctx = earnings_context(ticker, prices, args.cache_dir) if args.model == "garch_earn" else None
+    model = _factory(args.model, args.drift, args, ctx)().fit(rets)
     label = model_label(args.model, args)
     rng = np.random.default_rng(args.seed)
     paths = model.simulate(S0, H, args.paths, rng)  # one set of paths; read each horizon off it

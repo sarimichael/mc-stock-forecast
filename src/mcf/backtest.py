@@ -77,7 +77,8 @@ def run_backtest(
 
     rows = []
     for t in candidates:
-        r = logret[t - window:t]  # returns ending at or before the close of t
+        # returns ending at or before the close of t, dated by the close they end at
+        r = pd.Series(logret[t - window:t], index=dates[t - window + 1:t + 1])
         S0 = values[t]
         h_avail = [h for h in horizons if t + h < n]
         for name, factory in models.items():

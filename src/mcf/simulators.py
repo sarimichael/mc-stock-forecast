@@ -15,9 +15,10 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 import numpy as np
+import pandas as pd
 
 DRIFTS = ("historical", "zero", "risk_free")
-MODELS = ("gbm", "gbm_t", "jump", "garch", "fhs", "bootstrap", "block_bootstrap")
+MODELS = ("gbm", "gbm_t", "jump", "garch", "garch_earn", "fhs", "bootstrap", "block_bootstrap")
 TRADING_DAYS_PER_YEAR = 252
 
 
@@ -380,6 +381,7 @@ class GARCH(Simulator):
         self.stationary_ = self.persistence < 0.999
 
         self.std_resid_ = np.asarray(x / np.asarray(res.conditional_volatility), dtype=float)
+        self.cond_var_ = np.asarray(res.conditional_volatility, dtype=float) ** 2 / s2  # sigma2_t per window day
         last_var = float(res.conditional_volatility[-1]) ** 2 / s2
         last_eps = float(x[-1]) / self._SCALE
         self.sigma2_next_ = self._next_var(last_eps, last_var)
@@ -434,12 +436,17 @@ class GARCH(Simulator):
         w = rng.chisquare(self.nu_, (n, H))
         return z * np.sqrt((self.nu_ - 2.0) / w)  # t_nu scaled to unit variance
 
+    def _jumps(self, rng, n, H):
+        """Extra log-return jumps per step, shape (n, H), or None (plain GARCH)."""
+        return None
+
     def simulate(self, S0: float, horizon: int, n_paths: int, rng: np.random.Generator) -> np.ndarray:
         if not hasattr(self, "sigma2_next_"):
             raise RuntimeError("GARCH must be fit() before simulate()")
         _validate_sim_args(S0, horizon, n_paths, rng)
         n, H = int(n_paths), int(horizon)
         z = self._shocks(rng, n, H)
+        jumps = self._jumps(rng, n, H)  # drawn after z, so the shared shocks stay aligned with GARCH
         out = np.empty((n, H + 1))
         out[:, 0] = S0
         sigma2 = np.full(n, self.sigma2_next_)
@@ -449,6 +456,8 @@ class GARCH(Simulator):
             eps = np.sqrt(sigma2) * z[:, t]
             mean = self.mean_log_return_ if self.mu_ is None else self.mu_ - 0.5 * sigma2
             cum += mean + eps
+            if jumps is not None:
+                cum += jumps[:, t]
             out[:, t + 1] = S0 * np.exp(cum)
             nxt = self._next_var(eps, sigma2)
             if t < H - 1:  # the variance after the last step is never used
@@ -456,6 +465,81 @@ class GARCH(Simulator):
             sigma2 = np.minimum(nxt, self.max_var_)
         self.cap_path_share_ = float(hit.mean())  # share of paths where the cap bound at least once
         return out
+
+
+class GARCHEarn(GARCH):
+    """GARCH(1,1)-t plus a jump on known earnings reaction days inside the horizon.
+
+    The volatility model is exactly ``GARCH``. On every simulated day that
+    is an earnings reaction day (``earnings_days``), the log return gets an
+    extra independent jump J ~ N(0, s_J^2), with ``zero`` / ``risk_free``
+    drift compensated by -s_J^2/2 so E[S_T] is unchanged. The jump does not
+    enter the variance recursion.
+
+    s_J^2 is estimated from the earnings days inside the fit window only
+    (data strictly before the origin): the mean excess of the squared
+    demeaned earnings-day return over GARCH's conditional variance for that
+    day, floored at 0. fit() needs the returns as a pandas Series with a
+    DatetimeIndex (the last date is the origin); simulated step k is the
+    k-th day of ``trading_days`` after the origin, extended with weekdays
+    past its end. With no earnings days the model is plain GARCH.
+    """
+
+    def __init__(self, *args, earnings_days=None, trading_days=None, **kw):
+        super().__init__(*args, **kw)
+        self.earnings_days = pd.DatetimeIndex([] if earnings_days is None else earnings_days).normalize()
+        self.trading_days = None if trading_days is None else pd.DatetimeIndex(trading_days).normalize()
+
+    def fit(self, log_returns) -> "GARCHEarn":
+        if len(self.earnings_days) and not isinstance(getattr(log_returns, "index", None), pd.DatetimeIndex):
+            raise ValueError("garch_earn needs log returns as a Series with a DatetimeIndex")
+        super().fit(log_returns)
+        if not len(self.earnings_days):
+            self.origin_, self.n_events_, self.jump_var_ = None, 0, 0.0
+            self.event_dates_ = pd.DatetimeIndex([])
+            return self
+        s = pd.Series(np.asarray(log_returns, dtype=float), index=pd.DatetimeIndex(log_returns.index).normalize())
+        s = s[np.isfinite(s.to_numpy())]
+        self.origin_ = s.index[-1]
+        on = s.index.isin(self.earnings_days)  # window days only, so never after the origin
+        self.event_dates_ = s.index[on]
+        self.n_events_ = int(on.sum())
+        if self.n_events_:
+            x = s.to_numpy()[on] - self.mean_log_return_
+            self.jump_var_ = float(max(np.mean(x**2 - self.cond_var_[on]), 0.0))
+        else:
+            self.jump_var_ = 0.0
+        return self
+
+    @property
+    def jump_vol(self) -> float:
+        """Standard deviation of the earnings-day jump in log returns."""
+        return float(np.sqrt(self.jump_var_))
+
+    def future_days(self, H: int) -> pd.DatetimeIndex:
+        """The H trading days after the origin."""
+        cal = self.trading_days if self.trading_days is not None else pd.DatetimeIndex([])
+        days = cal[cal > self.origin_][:H]
+        if len(days) < H:
+            start = days[-1] if len(days) else self.origin_
+            days = days.append(pd.bdate_range(start + pd.Timedelta(days=1), periods=H - len(days)))
+        return days
+
+    def event_steps(self, H: int) -> np.ndarray:
+        """0-based step indices (step k moves the price to day k + 1) that are earnings reaction days."""
+        if self.origin_ is None:
+            return np.array([], dtype=int)
+        return np.flatnonzero(self.future_days(H).isin(self.earnings_days))
+
+    def _jumps(self, rng, n, H):
+        steps = self.event_steps(H)
+        if not steps.size or self.jump_var_ <= 0:
+            return None
+        j = np.zeros((n, H))
+        j[:, steps] = self.jump_vol * rng.standard_normal((n, steps.size))
+        if self.mu_ is not None:  # zero / risk_free: keep E[S_T] unchanged
+            j[:, steps] -= 0.5 * self.jump_var_
+        return j
 
 
 class FHS(GARCH):
@@ -583,6 +667,8 @@ def make_simulator(model: str, drift: str = "historical", risk_free_rate: float 
         return MertonJump(drift=drift, risk_free_rate=risk_free_rate, **kw)
     if model == "garch":
         return GARCH(drift=drift, risk_free_rate=risk_free_rate, **kw)
+    if model == "garch_earn":
+        return GARCHEarn(drift=drift, risk_free_rate=risk_free_rate, **kw)
     if model == "fhs":
         return FHS(drift=drift, risk_free_rate=risk_free_rate, **kw)
     if model == "bootstrap":

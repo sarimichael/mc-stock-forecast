@@ -30,7 +30,7 @@ splits are already folded in. A warning is raised if any one-day move looks
 like an unadjusted split, if trading days are missing, or if fewer than 250
 returns are available.
 
-Options: `--model {gbm,gbm_t,jump,garch,fhs,bootstrap,block_bootstrap}` (default gbm), `--drift {historical,zero,risk_free}`, `--risk-free 0.04`,
+Options: `--model {gbm,gbm_t,jump,garch,garch_earn,fhs,bootstrap,block_bootstrap}` (default gbm), `--drift {historical,zero,risk_free}`, `--risk-free 0.04`,
 `--window N` (0 = all history), `--seed`, `--asof YYYY-MM-DD` (forecast as of a
 past date; only closes strictly before it are used), `--refresh` (ignore the
 cache), `--no-plots`.
@@ -52,6 +52,11 @@ cache), `--no-plots`.
   volatility is kept in full on day one, and only runaway paths are stopped.
   The backtest records non-stationary and non-converged fits and how often the
   cap binds.
+- **garch_earn**: `garch` plus a normal jump on every known earnings reaction
+  day inside the horizon; the jump's variance is the average excess of past
+  earnings-day squared returns (inside the fit window, so before the origin)
+  over GARCH's conditional variance. Earnings dates come from
+  `data/earnings/TICKER.csv`; without them it is plain `garch`.
 - **fhs**: filtered historical simulation: GARCH(1,1)-t volatility (same fit,
   options and cap rule as `garch`) with shocks resampled from the window's
   standardized residuals, so their empirical skew and tails are kept.
