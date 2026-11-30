@@ -100,6 +100,27 @@ non-stationary (volatility-capped) and non-converged fits is printed and
 recorded per origin. Outputs: records and summary
 CSVs, a PIT histogram grid and a calibration curve in `outputs/`.
 
+## Study
+
+```bash
+mcf study
+```
+
+Runs every model with historical and zero drift on NVDA, AMD and SMH and
+writes `outputs/study/tables.md` plus CSVs:
+
+1. main results per ticker and horizon (window 500), with Diebold-Mariano
+   CRPS comparisons against GBM-historical and a cross-ticker ranking;
+2. NVDA and AMD split into forecast windows with and without an earnings
+   reaction day (dates from yfinance, kept in the editable
+   `data/earnings/TICKER.csv`, columns `date,time` in New York time; an
+   announcement at or after 16:00 reacts the next trading day);
+3. fit-window sensitivity (500/1000/2000) on the origins all windows share;
+4. how often the GARCH volatility cap binds.
+
+Rows resting on fewer than 150 non-overlapping origins are marked ⚠.
+Results of the last run are written up in `RESULTS.md`.
+
 ## Tests
 
 ```bash
