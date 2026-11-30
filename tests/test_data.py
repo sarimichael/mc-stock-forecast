@@ -100,7 +100,9 @@ def test_split_adjusted_series_passes(prices):
 def test_unadjusted_split_is_flagged(prices, ratio):
     from mcf.data import SuspectedSplitWarning, find_suspected_splits
 
-    raw = prices.copy()
+    flat = prices.copy()
+    flat.iloc[400:] *= prices.iloc[399] / prices.iloc[400]  # no genuine move on the split day
+    raw = flat.copy()
     raw.iloc[400:] /= ratio  # what an unadjusted N:1 split looks like
     hits = find_suspected_splits(raw)
     assert [d for d, _ in hits] == [prices.index[400]]
@@ -198,3 +200,64 @@ def test_naive_now_is_new_york_time(prices):
     before = data.drop_incomplete_bar(prices, now=today + pd.Timedelta(hours=12))
     after = data.drop_incomplete_bar(prices, now=today + pd.Timedelta(hours=17))
     assert before.index[-1] < today and after.index[-1] == today
+
+
+def _unadjusted(prices, day, ratio, move=0.0):
+    """Unadjusted series with an N:1 split on ``day`` and a genuine log move ``move`` that day."""
+    raw = prices.copy()
+    raw.iloc[day:] *= np.exp(move) * prices.iloc[day - 1] / prices.iloc[day]
+    raw.iloc[day:] /= ratio
+    return raw
+
+
+def test_known_splits_catch_what_the_heuristic_misses(prices):
+    from mcf.data import find_suspected_splits, find_unadjusted_splits
+
+    d1, d2 = prices.index[300], prices.index[500]
+    splits = pd.Series({d1: 1.5, d2: 2.0})
+    # a 3:2 split, and a 2:1 split on a day the stock also fell 14% (NVDA 2000-06-27)
+    raw = _unadjusted(_unadjusted(prices, 300, 1.5), 500, 2.0, move=np.log(0.86))
+    assert find_suspected_splits(raw) == []  # the price-only heuristic misses both
+    assert find_unadjusted_splits(raw, splits) == [(d1, 1.5), (d2, 2.0)]
+    # correctly adjusted prices, including a genuine -20% crash on a split date, pass
+    adjusted = prices.copy()
+    adjusted.iloc[500:] *= 0.80 * prices.iloc[499] / prices.iloc[500]
+    assert find_unadjusted_splits(adjusted, splits) == []
+    # a reverse 1:10 split is ratio 0.1: unadjusted prices jump 10x
+    assert find_unadjusted_splits(_unadjusted(prices, 300, 0.1), pd.Series({d1: 0.1})) == [(d1, 0.1)]
+
+
+def test_download_keeps_split_history(monkeypatch):
+    idx = pd.bdate_range("2024-06-06", periods=4)
+    df = pd.DataFrame({"Adj Close": [120.0, 121.0, 122.0, np.nan], "Close": [1200.0, 1210.0, 122.0, np.nan],
+                       "Dividends": [0.0, 0.0, 0.0, 0.01], "Stock Splits": [0.0, 0.0, 10.0, 0.0]}, index=idx)
+
+    import yfinance
+
+    monkeypatch.setattr(yfinance, "download", lambda *a, **k: df)
+    s = data._download("XYZ")
+    assert list(s) == [120.0, 121.0, 122.0]  # the dividend-only row is not a missing close
+    assert s.attrs["splits"].to_dict() == {idx[2]: 10.0}
+
+
+def test_load_prices_warns_on_unadjusted_known_split(tmp_path, monkeypatch, prices):
+    raw = _unadjusted(prices, 400, 4.0, move=0.08)
+    raw.attrs["splits"] = pd.Series({prices.index[400]: 4.0})
+    monkeypatch.setattr("mcf.data._download", lambda t: raw.copy())
+    from mcf.data import SuspectedSplitWarning
+
+    with pytest.warns(SuspectedSplitWarning, match="known splits"):
+        load_prices("NVDA", cache_dir=tmp_path)
+    assert data.splits_path("NVDA", tmp_path).exists()
+    with pytest.warns(SuspectedSplitWarning, match="known splits"):
+        load_prices("NVDA", cache_dir=tmp_path)  # served from cache: still checked
+
+
+def test_load_prices_adjusted_known_split_is_quiet(tmp_path, monkeypatch, prices):
+    adj = prices.copy()
+    adj.attrs["splits"] = pd.Series({prices.index[400]: 4.0})
+    monkeypatch.setattr("mcf.data._download", lambda t: adj.copy())
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", data.SuspectedSplitWarning)
+        load_prices("NVDA", cache_dir=tmp_path)
+        load_prices("NVDA", cache_dir=tmp_path)

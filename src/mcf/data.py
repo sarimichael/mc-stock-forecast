@@ -59,7 +59,11 @@ class StaleCacheWarning(UserWarning):
 
 
 def _download(ticker: str) -> pd.Series:
-    """Download the full adjusted-close history for ``ticker`` from yfinance."""
+    """Download the full adjusted-close history for ``ticker`` from yfinance.
+
+    The returned series carries the source's split history (date -> ratio,
+    e.g. 4.0 for 4:1) in ``attrs["splits"]``, used to check the adjustment.
+    """
     import yfinance as yf
 
     df = yf.download(
@@ -67,7 +71,7 @@ def _download(ticker: str) -> pd.Series:
         period="max",
         interval="1d",
         auto_adjust=False,
-        actions=False,
+        actions=True,
         progress=False,
         threads=False,
     )
@@ -78,7 +82,16 @@ def _download(ticker: str) -> pd.Series:
         df.columns = df.columns.get_level_values(0)
     if "Adj Close" not in df.columns:
         raise ValueError(f"yfinance data for {ticker!r} has no 'Adj Close' column")
-    return df["Adj Close"]
+    adj = df["Adj Close"].copy()
+    splits = df["Stock Splits"] if "Stock Splits" in df.columns else pd.Series(dtype=float)
+    splits = splits[splits.fillna(0) > 0].astype(float)
+    # rows that exist only to carry an action (no bar that day) are not missing closes
+    action = splits.reindex(adj.index).notna()
+    if "Dividends" in df.columns:
+        action |= df["Dividends"].fillna(0) != 0
+    adj = adj[~(adj.isna() & action)]
+    adj.attrs["splits"] = splits
+    return adj
 
 
 def drop_incomplete_bar(prices: pd.Series, now: pd.Timestamp | None = None) -> pd.Series:
@@ -154,6 +167,49 @@ def cache_path(ticker: str, cache_dir: str | Path = DEFAULT_CACHE_DIR) -> Path:
     return Path(cache_dir) / f"{ticker.upper()}.csv"
 
 
+def splits_path(ticker: str, cache_dir: str | Path = DEFAULT_CACHE_DIR) -> Path:
+    return Path(cache_dir) / f"{ticker.upper()}_splits.csv"
+
+
+def _normalize_splits(splits) -> pd.Series:
+    s = pd.Series(splits, dtype=float)
+    s.index = pd.DatetimeIndex(pd.to_datetime(s.index)).tz_localize(None).normalize()
+    s.index.name = "Date"
+    return s[s > 0].sort_index().rename("ratio")
+
+
+def find_unadjusted_splits(prices: pd.Series, splits: pd.Series) -> list[tuple[pd.Timestamp, float]]:
+    """Known splits that the price series has not absorbed.
+
+    For each split (date, ratio R; R = 4 for 4:1, 0.1 for a 1:10 reverse
+    split), an unadjusted series moves by about 1/R that day. The split is
+    reported when the day's price ratio x is closer to 1/R than to 1 in log
+    terms, |log x + log R| < |log x|. Unlike ``find_suspected_splits`` this
+    catches 3:2 splits and splits on days with a large genuine move; it is
+    only fooled if the genuine move on the split day itself exceeds a factor
+    sqrt(R) (-29% for a 2:1 split).
+    """
+    hits = []
+    for date, R in _normalize_splits(splits).items():
+        if date not in prices.index or R == 1:
+            continue
+        i = prices.index.get_loc(date)
+        if i == 0:
+            continue
+        lx = float(np.log(prices.iloc[i] / prices.iloc[i - 1]))
+        if abs(lx + np.log(R)) < abs(lx):
+            hits.append((date, float(R)))
+    return hits
+
+
+def _warn_unadjusted_splits(prices: pd.Series, splits: pd.Series, ticker: str) -> None:
+    hits = find_unadjusted_splits(prices, splits)
+    if hits:
+        shown = ", ".join(f"{d:%Y-%m-%d} ({r:g}:1)" for d, r in hits)
+        warnings.warn(f"{ticker}: prices are not adjusted for known splits: {shown}; "
+                      "prices must be split-adjusted", SuspectedSplitWarning, stacklevel=3)
+
+
 def load_prices(
     ticker: str,
     start: str | pd.Timestamp | None = None,
@@ -171,8 +227,13 @@ def load_prices(
     path = cache_path(ticker, cache_dir)
     fresh = cache_is_fresh(path, max_age_hours)
 
+    spath = splits_path(ticker, cache_dir)
+
     def read_cache() -> pd.Series:
-        return _clean(pd.read_csv(path, index_col=0, parse_dates=True).iloc[:, 0], ticker)
+        cached = _clean(pd.read_csv(path, index_col=0, parse_dates=True).iloc[:, 0], ticker)
+        if spath.exists():
+            _warn_unadjusted_splits(cached, pd.read_csv(spath, index_col=0, parse_dates=True).iloc[:, 0], ticker)
+        return cached
 
     if fresh and not refresh:
         prices = read_cache()
@@ -186,11 +247,14 @@ def load_prices(
                           "which may be out of date", StaleCacheWarning, stacklevel=2)
             prices = read_cache()
             return prices[prices.index >= pd.Timestamp(start)] if start is not None else prices
+        splits = _normalize_splits(raw.attrs.get("splits", pd.Series(dtype=float)))
         prices = drop_incomplete_bar(_clean(raw, ticker))
         if prices.empty:
             raise ValueError(f"no usable adjusted-close data for {ticker!r}")
+        _warn_unadjusted_splits(prices, splits, ticker)
         path.parent.mkdir(parents=True, exist_ok=True)
         prices.rename("adj_close").to_csv(path)
+        splits.to_csv(spath)
 
     if start is not None:
         prices = prices[prices.index >= pd.Timestamp(start)]
@@ -230,6 +294,10 @@ def find_gaps(prices: pd.Series, max_missing: int = 1) -> list[tuple[pd.Timestam
 
 def find_suspected_splits(prices: pd.Series) -> list[tuple[pd.Timestamp, float]]:
     """Dates whose one-day price ratio looks like an unadjusted N:1 split.
+
+    A heuristic from prices alone: it cannot see 3:2 splits or a split on a
+    day with a large genuine move (NVDA 2000-06-27). ``load_prices`` also
+    checks the source's own split history with ``find_unadjusted_splits``.
 
     Returns (date, ratio) pairs where ratio = P_t / P_{t-1} is at least
     ``SPLIT_MOVE_THRESHOLD`` away from 1 and within ``SPLIT_RATIO_TOLERANCE``
