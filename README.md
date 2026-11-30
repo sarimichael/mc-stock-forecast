@@ -30,7 +30,7 @@ splits are already folded in. A warning is raised if any one-day move looks
 like an unadjusted split, if trading days are missing, or if fewer than 250
 returns are available.
 
-Options: `--model {gbm,garch}` (default gbm), `--drift {historical,zero,risk_free}`, `--risk-free 0.04`,
+Options: `--model {gbm,gbm_t,jump,garch,fhs,bootstrap,block_bootstrap}` (default gbm), `--drift {historical,zero,risk_free}`, `--risk-free 0.04`,
 `--window N` (0 = all history), `--seed`, `--asof YYYY-MM-DD` (forecast as of a
 past date; only closes strictly before it are used), `--refresh` (ignore the
 cache), `--no-plots`.
@@ -51,6 +51,9 @@ cache), `--no-plots`.
   for those fits only, simulated daily volatility is capped at 5x the fit
   window's sample volatility. Stationary fits are never capped. The backtest
   records which fits were non-stationary or did not converge.
+- **fhs**: filtered historical simulation: GARCH(1,1)-t volatility (same fit,
+  options and cap rule as `garch`) with shocks resampled from the window's
+  standardized residuals, so their empirical skew and tails are kept.
 - **bootstrap**: iid resampling of the fit window's daily log returns (keeps
   their fat tails and skew, not their volatility clustering).
 - **block_bootstrap**: stationary block bootstrap (Politis & Romano) of the

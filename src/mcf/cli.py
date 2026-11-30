@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from mcf import backtest, data, metrics, plots
-from mcf.simulators import DRIFTS, GARCH, GBMT, MODELS, Bootstrap, MertonJump, make_simulator
+from mcf.simulators import DRIFTS, FHS, GARCH, GBMT, MODELS, Bootstrap, MertonJump, make_simulator
 
 DEFAULT_TICKER = "NVDA"
 DEFAULT_HORIZONS = (5, 20, 60)
@@ -74,7 +74,7 @@ def _add_garch_options(p: argparse.ArgumentParser) -> None:
                    help="block_bootstrap mean block length in days (default: round(window^(1/3)))")
 
 
-GARCH_FAMILY = ("garch",)
+GARCH_FAMILY = ("garch", "fhs")
 
 
 def model_kwargs(model: str, args: argparse.Namespace) -> dict:
@@ -98,6 +98,7 @@ def model_label(model: str, args: argparse.Namespace) -> str:
         "gbm_t": "GBM-t",
         "jump": "Merton jump-diffusion",
         "garch": garch,
+        "fhs": f"FHS ({garch} volatility, bootstrapped residuals)",
         "bootstrap": "iid bootstrap",
         "block_bootstrap": "stationary block bootstrap",
     }
@@ -111,6 +112,8 @@ def describe_fit(model) -> str:
         cap = "  [non-stationary fit: volatility capped]" if model.capped_ else ""
         text = (f"next-day vol {model.annual_volatility:.1%}/yr, long-run vol "
                 f"{model.long_run_annual_volatility:.1%}/yr, persistence {model.persistence:.3f}{nu}{conv}{cap}")
+        if isinstance(model, FHS):
+            text += f"\n     shocks resampled from {model.residuals_.size} standardized residuals"
         if model.drift == "historical":
             text += (f"\n     log drift {model.mean_log_return_ * model.periods_per_year:+.1%}/yr"
                      f"{_drift_caveat(model)}")

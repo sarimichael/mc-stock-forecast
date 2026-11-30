@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 import numpy as np
 
 DRIFTS = ("historical", "zero", "risk_free")
-MODELS = ("gbm", "gbm_t", "jump", "garch", "bootstrap", "block_bootstrap")
+MODELS = ("gbm", "gbm_t", "jump", "garch", "fhs", "bootstrap", "block_bootstrap")
 TRADING_DAYS_PER_YEAR = 252
 
 
@@ -380,6 +380,7 @@ class GARCH(Simulator):
         self.capped_ = not self.stationary_
         self.max_var_ = (self.max_vol_multiple * self.sample_sigma_) ** 2 if self.capped_ else float("inf")
 
+        self.std_resid_ = np.asarray(x / np.asarray(res.conditional_volatility), dtype=float)
         last_var = float(res.conditional_volatility[-1]) ** 2 / s2
         last_eps = float(x[-1]) / self._SCALE
         self.sigma2_next_ = min(self._next_var(last_eps, last_var), self.max_var_)
@@ -450,6 +451,30 @@ class GARCH(Simulator):
             out[:, t + 1] = S0 * np.exp(cum)
             sigma2 = np.minimum(self._next_var(eps, sigma2), self.max_var_)
         return out
+
+
+class FHS(GARCH):
+    """Filtered historical simulation (Barone-Adesi et al.).
+
+    Volatility follows the fitted GARCH(1,1) exactly as in ``GARCH``
+    (t likelihood by default, optional GJR term, same cap rule), but the
+    shocks are not drawn from a parametric distribution: they are resampled
+    iid from the window's standardized residuals eps_t / sigma_t,
+    re-standardized to mean 0 and variance 1. This keeps the residuals'
+    empirical skew and tails while GARCH supplies the volatility clustering.
+    """
+
+    def fit(self, log_returns) -> "FHS":
+        super().fit(log_returns)
+        z = self.std_resid_
+        z = (z - z.mean()) / z.std()
+        self.residuals_ = z
+        self.sorted_residuals_ = np.sort(z)
+        return self
+
+    def _shocks(self, rng, n, H):
+        """Resampled standardized residuals, driven by the shared normals (common random numbers)."""
+        return _empirical_draws(self.sorted_residuals_, rng.standard_normal((n, H)))
 
 
 class Bootstrap(Simulator):
@@ -553,6 +578,8 @@ def make_simulator(model: str, drift: str = "historical", risk_free_rate: float 
         return MertonJump(drift=drift, risk_free_rate=risk_free_rate, **kw)
     if model == "garch":
         return GARCH(drift=drift, risk_free_rate=risk_free_rate, **kw)
+    if model == "fhs":
+        return FHS(drift=drift, risk_free_rate=risk_free_rate, **kw)
     if model == "bootstrap":
         return Bootstrap(drift=drift, risk_free_rate=risk_free_rate, block=False, **kw)
     if model == "block_bootstrap":

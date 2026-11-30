@@ -191,3 +191,18 @@ def test_forecast_with_jump(tmp_path, fake_download, capsys):
     run(tmp_path, "--no-plots", "--model", "jump", "--horizon", "5")
     out = capsys.readouterr().out
     assert "Merton jump-diffusion" in out and "jumps/yr" in out
+
+
+def test_forecast_with_fhs(tmp_path, fake_download, capsys):
+    res = run(tmp_path, "--no-plots", "--model", "fhs", "--horizon", "5")
+    out = capsys.readouterr().out
+    assert "FHS" in out and "standardized residuals" in out and "persistence" in out
+    assert res["model"].dist == "t"
+
+
+def test_all_models_available_in_cli():
+    from mcf.simulators import MODELS
+
+    assert set(MODELS) == {"gbm", "gbm_t", "jump", "garch", "fhs", "bootstrap", "block_bootstrap"}
+    for m in MODELS:
+        assert parse("--model", m).model == m
