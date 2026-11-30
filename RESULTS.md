@@ -9,6 +9,42 @@ resting on fewer than 150 non-overlapping (independent) origins.** That covers e
 for NVDA (108) and SMH (102), every earnings-window subgroup (96–98), and the "no earnings" 60-day
 subgroups (5–7).
 
+## Holdout tickers (out-of-sample)
+
+### Frozen holdout list (written 2026-11-30, before any holdout run)
+
+This list and the protocol below were committed before any holdout backtest was run or any
+holdout earnings dates were downloaded. Nothing in the models, settings or metrics may be changed
+because of holdout results.
+
+| ticker | why it is in the holdout |
+|---|---|
+| INTC | semiconductor without NVDA's run (long decline since 2020) |
+| QCOM | semiconductor without NVDA's run |
+| MU | semiconductor without NVDA's run (memory cycle) |
+| TXN | semiconductor without NVDA's run (analog, lower volatility) |
+| JPM | non-tech: bank, a different volatility level, 2008 crisis |
+| KO | non-tech: low-volatility consumer staple |
+| XOM | non-tech: energy, commodity-driven volatility |
+| SPY | index ETF: no single-company earnings |
+
+Protocol, fixed in advance:
+- Same study as the main run: `mcf study` with all 8 models, horizons 5/20/60, fit window 500,
+  origins every 5 trading days, 2,000 paths, seed 42 (shared draws), GARCH-t symmetric, default
+  block length, same cap. Drift: **zero** only (the default), so the baseline is gbm-zero.
+- History from about 2001, like the main study: first origin 2001-01-16 (NVDA's first origin),
+  prices through the latest close.
+- Same metrics: mean and median CRPS of log(S_T/S0), 50/90% coverage, PIT, 95% VaR with Kupiec,
+  Diebold-Mariano with Newey-West variance against gbm-zero, ⚠ when there are fewer than 150
+  non-overlapping origins.
+- Earnings dates come from the same source as NVDA/AMD (yfinance, up to 100 reports), written
+  unedited to `data/earnings/`. SPY has no earnings, so `garch_earn` is N/A there and no dates are
+  invented.
+- Later stages may evaluate a new variant on these tickers **once**, after it has been chosen on
+  NVDA/AMD/SMH only.
+- Disclosure: a price file for MU was downloaded once in this repo's first session (when MU was a
+  comparison ticker for SNDK), for a CLI smoke test only. No model or setting was chosen with it.
+
 ## Decisions made
 
 - Bootstrap is two model names: `bootstrap` (iid) and `block_bootstrap` (stationary bootstrap of Politis & Romano, geometric block lengths). Default mean block length is round(n^(1/3)) of the fit window (8 for 500 days), set with `--block-size`.
