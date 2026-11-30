@@ -228,22 +228,33 @@ class GARCH(Simulator):
     def long_run_annual_volatility(self) -> float:
         return float(np.sqrt(self.long_run_variance * self.periods_per_year))
 
-    def _shocks(self, rng, n):
+    def _shocks(self, rng, n, H):
+        """Unit-variance shocks, shape (n, H).
+
+        The normal draws come first and in the same (n_paths, horizon)
+        layout as GBM's, so a GBM and a GARCH model given the same seed share
+        their random numbers (common random numbers): with normal shocks the
+        draws are identical; Student-t shocks are built from the same normals
+        as z * sqrt(nu / chi2_nu), which is exactly t-distributed.
+        """
+        z = rng.standard_normal((n, H))
         if self.dist == "normal":
-            return rng.standard_normal(n)
-        return rng.standard_t(self.nu_, n) * np.sqrt((self.nu_ - 2.0) / self.nu_)
+            return z
+        w = rng.chisquare(self.nu_, (n, H))
+        return z * np.sqrt((self.nu_ - 2.0) / w)  # t_nu scaled to unit variance
 
     def simulate(self, S0: float, horizon: int, n_paths: int, rng: np.random.Generator) -> np.ndarray:
         if not hasattr(self, "sigma2_next_"):
             raise RuntimeError("GARCH must be fit() before simulate()")
         _validate_sim_args(S0, horizon, n_paths, rng)
         n, H = int(n_paths), int(horizon)
+        z = self._shocks(rng, n, H)
         out = np.empty((n, H + 1))
         out[:, 0] = S0
         sigma2 = np.full(n, self.sigma2_next_)
         cum = np.zeros(n)
         for t in range(H):
-            eps = np.sqrt(sigma2) * self._shocks(rng, n)
+            eps = np.sqrt(sigma2) * z[:, t]
             mean = self.mean_log_return_ if self.mu_ is None else self.mu_ - 0.5 * sigma2
             cum += mean + eps
             out[:, t + 1] = S0 * np.exp(cum)
@@ -252,9 +263,13 @@ class GARCH(Simulator):
 
 
 def make_simulator(model: str, drift: str = "historical", risk_free_rate: float = 0.04, **kw) -> Simulator:
-    """Build an unfitted simulator by name ("gbm" or "garch")."""
+    """Build an unfitted simulator by name ("gbm" or "garch").
+
+    Extra keyword arguments go to the simulator's constructor; an option the
+    simulator does not take (e.g. ``dist`` for GBM) raises ``TypeError``.
+    """
     if model == "gbm":
-        return GBM(drift=drift, risk_free_rate=risk_free_rate)
+        return GBM(drift=drift, risk_free_rate=risk_free_rate, **kw)
     if model == "garch":
         return GARCH(drift=drift, risk_free_rate=risk_free_rate, **kw)
     raise ValueError(f"model must be one of {MODELS}, got {model!r}")

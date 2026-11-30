@@ -178,3 +178,29 @@ def test_make_simulator():
     assert isinstance(g, GARCH) and g.asymmetric and g.drift == "zero"
     with pytest.raises(ValueError):
         make_simulator("heston")
+
+
+@pytest.mark.parametrize("dist", ["normal", "t"])
+def test_common_random_numbers_with_gbm(returns, dist):
+    # the same seed must give GBM and GARCH the same underlying draws
+    gbm = GBM(drift="zero").fit(returns)
+    garch = GARCH(drift="zero", dist=dist).fit(returns)
+    a = np.log(gbm.simulate(100.0, 20, 4000, np.random.default_rng(5))[:, -1])
+    b = np.log(garch.simulate(100.0, 20, 4000, np.random.default_rng(5))[:, -1])
+    assert np.corrcoef(a, b)[0, 1] > 0.8
+
+
+def test_t_shocks_are_unit_variance_student_t(fitted):
+    from scipy.stats import kstest, t
+
+    z = fitted._shocks(np.random.default_rng(0), 20_000, 3).ravel()
+    assert z.var() == pytest.approx(1.0, rel=0.05)
+    scale = np.sqrt((fitted.nu_ - 2) / fitted.nu_)
+    assert kstest(z / scale, t(fitted.nu_).cdf).pvalue > 0.01
+
+
+def test_make_simulator_rejects_and_forwards_options():
+    with pytest.raises(TypeError):
+        make_simulator("gbm", dist="t")
+    assert make_simulator("gbm", periods_per_year=365).periods_per_year == 365
+    assert make_simulator("garch", periods_per_year=365).periods_per_year == 365
