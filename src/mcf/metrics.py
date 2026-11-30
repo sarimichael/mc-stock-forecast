@@ -115,3 +115,73 @@ def diebold_mariano(d: np.ndarray, lag: int) -> tuple[float, float]:
         return float("nan"), float("nan")
     stat = d.mean() / np.sqrt(s / n)
     return float(stat), float(2.0 * student_t.sf(abs(stat), df=n - 1))
+
+
+# --- options ----------------------------------------------------------------------
+
+
+def bs_price(S: float, K, T: float, sigma, r: float = 0.0, kind: str = "call"):
+    """Black-Scholes price (no dividends); T in years, r continuously compounded."""
+    from scipy.stats import norm
+
+    K, sigma = np.asarray(K, dtype=float), np.asarray(sigma, dtype=float)
+    sd = sigma * np.sqrt(T)
+    d1 = (np.log(S / K) + (r + 0.5 * sigma**2) * T) / sd
+    d2 = d1 - sd
+    if kind == "call":
+        return S * norm.cdf(d1) - K * np.exp(-r * T) * norm.cdf(d2)
+    return K * np.exp(-r * T) * norm.cdf(-d2) - S * norm.cdf(-d1)
+
+
+def implied_vol(price: float, S: float, K: float, T: float, r: float = 0.0, kind: str = "call") -> float:
+    """Black-Scholes implied volatility by Brent's method; NaN if the price is outside no-arbitrage bounds."""
+    from scipy.optimize import brentq
+
+    intrinsic = max(S - K * np.exp(-r * T), 0.0) if kind == "call" else max(K * np.exp(-r * T) - S, 0.0)
+    upper = S if kind == "call" else K * np.exp(-r * T)
+    if not (np.isfinite(price) and T > 0 and intrinsic < price < upper):
+        return float("nan")
+    f = lambda v: float(bs_price(S, K, T, v, r, kind)) - price  # noqa: E731
+    try:
+        return float(brentq(f, 1e-4, 20.0, xtol=1e-10))
+    except ValueError:
+        return float("nan")
+
+
+def atm_implied_vol(chain: pd.DataFrame, S: float, T: float, r: float = 0.0) -> float:
+    """At-the-money implied vol of one expiry from bid/ask mids.
+
+    Call and put IVs are averaged at each of the two listed strikes around
+    ``S`` and interpolated linearly in strike to ``S``. Quotes without a
+    positive bid or ask are ignored.
+    """
+    c = chain[(chain["bid"] > 0) & (chain["ask"] >= chain["bid"])].copy()
+    c["mid"] = 0.5 * (c["bid"] + c["ask"])
+    strikes = np.sort(c["strike"].unique())
+    below, above = strikes[strikes <= S], strikes[strikes >= S]
+    if not len(below) or not len(above):
+        return float("nan")
+    pts = []
+    for K in sorted({below[-1], above[0]}):
+        ivs = [implied_vol(m, S, K, T, r, kind) for kind, m in c.loc[c["strike"] == K, ["kind", "mid"]].itertuples(index=False)]
+        ivs = [v for v in ivs if np.isfinite(v)]
+        if ivs:
+            pts.append((K, float(np.mean(ivs))))
+    if not pts:
+        return float("nan")
+    if len(pts) == 1:
+        return pts[0][1]
+    (k0, v0), (k1, v1) = pts
+    return float(v0 + (v1 - v0) * (S - k0) / (k1 - k0))
+
+
+def event_implied_move(iv_before: float, T_before: float, iv_after: float, T_after: float) -> float:
+    """Standard deviation of a one-off event's log move from the IV term structure.
+
+    With constant non-event variance (taken from the expiry before the
+    event) the after-expiry total variance is iv_before^2 * T_after +
+    sigma_E^2, so sigma_E = sqrt(T_after * (iv_after^2 - iv_before^2)).
+    NaN if the term structure shows no event premium.
+    """
+    x = T_after * (iv_after**2 - iv_before**2)
+    return float(np.sqrt(x)) if x > 0 else float("nan")

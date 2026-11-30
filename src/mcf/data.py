@@ -434,3 +434,47 @@ def earnings_reaction_days(announcements: pd.Series, trading_days: pd.DatetimeIn
     pos = np.where(after_close, days.searchsorted(day, side="right"), days.searchsorted(day, side="left"))
     pos = pos[pos < len(days)]
     return pd.DatetimeIndex(sorted(set(days[pos])))
+
+
+# --- option chains --------------------------------------------------------------
+
+
+def download_option_chains(ticker: str, max_expiries: int | None = None) -> tuple[pd.DataFrame, float, pd.Timestamp]:
+    """Current option quotes from yfinance: (chains, spot, quote time in New York).
+
+    ``chains`` has one row per contract: expiry, kind ("call"/"put"),
+    strike, bid, ask, last, iv_yahoo, volume, open_interest. Not cached:
+    quotes are a snapshot.
+    """
+    import yfinance as yf
+
+    t = yf.Ticker(ticker)
+    expiries = list(t.options)[:max_expiries] if max_expiries else list(t.options)
+    if not expiries:
+        raise ValueError(f"yfinance returned no option expiries for {ticker!r}")
+    parts, spot = [], None
+    for e in expiries:
+        oc = t.option_chain(e)
+        u = getattr(oc, "underlying", None) or {}
+        spot = spot or u.get("regularMarketPrice")
+        for kind, df in (("call", oc.calls), ("put", oc.puts)):
+            parts.append(pd.DataFrame({
+                "expiry": pd.Timestamp(e), "kind": kind, "strike": df["strike"].astype(float),
+                "bid": df["bid"].astype(float), "ask": df["ask"].astype(float),
+                "last": df["lastPrice"].astype(float), "iv_yahoo": df["impliedVolatility"].astype(float),
+                "volume": df["volume"].astype(float), "open_interest": df["openInterest"].astype(float)}))
+    if spot is None:
+        raise ValueError(f"no underlying price for {ticker!r}")
+    return pd.concat(parts, ignore_index=True), float(spot), pd.Timestamp.now(tz=MARKET_TZ)
+
+
+def trading_days_between(start: pd.Timestamp, end: pd.Timestamp) -> int:
+    """NYSE sessions after ``start`` up to and including ``end`` (weekdays minus US federal holidays)."""
+    from pandas.tseries.holiday import USFederalHolidayCalendar
+
+    start, end = pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize()
+    if end <= start:
+        return 0
+    hol = USFederalHolidayCalendar().holidays(start, end)
+    days = pd.bdate_range(start + pd.Timedelta(days=1), end)
+    return int(len(days.difference(hol)))

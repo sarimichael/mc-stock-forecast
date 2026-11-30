@@ -82,6 +82,17 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("--cache-dir", default=str(data.DEFAULT_CACHE_DIR))
     st.add_argument("--outdir", default="outputs/study")
     _add_garch_options(st)
+
+    iv = sub.add_parser("iv", help="compare GARCH forecast vol with at-the-money implied vol from option chains")
+    iv.add_argument("--ticker", default=DEFAULT_TICKER)
+    iv.add_argument("--horizon", type=int, nargs="+", default=list(DEFAULT_HORIZONS))
+    iv.add_argument("--window", type=int, default=data.DEFAULT_WINDOW)
+    iv.add_argument("--paths", type=int, default=50_000)
+    iv.add_argument("--seed", type=int, default=42)
+    iv.add_argument("--risk-free", type=float, default=0.04)
+    iv.add_argument("--cache-dir", default=str(data.DEFAULT_CACHE_DIR))
+    iv.add_argument("--outdir", default="outputs/iv")
+    _add_garch_options(iv)
     return parser
 
 
@@ -507,6 +518,96 @@ def run_study(args: argparse.Namespace) -> dict:
     return {"records": records, "main": main, "ranking": rank, "dir": outdir}
 
 
+def run_iv(args: argparse.Namespace) -> dict:
+    """GARCH-t (and garch_earn) forecast vol vs ATM implied vol; options-implied earnings move."""
+    ticker = args.ticker.upper()
+    chains, spot, quoted = data.download_option_chains(ticker)
+    prices = data.load_prices(ticker, cache_dir=args.cache_dir)
+    last_close = prices.index[-1]
+    S0 = float(prices.iloc[-1])
+    rets = data.log_returns(prices, window=args.window)
+    args.drift = "zero"
+    ctx = earnings_context(ticker, prices, args.cache_dir)
+    garch = _factory("garch", "zero", args)().fit(rets)
+    earn = _factory("garch_earn", "zero", args, ctx)().fit(rets)
+
+    exp = pd.DataFrame({"expiry": sorted(chains["expiry"].unique())})
+    exp["h"] = [data.trading_days_between(last_close, e) for e in exp["expiry"]]
+    close = (exp["expiry"] + pd.Timedelta(hours=16)).dt.tz_localize(data.MARKET_TZ)
+    exp["T"] = (close - quoted).dt.total_seconds() / (365 * 86400)
+    exp = exp[(exp["h"] >= 1) & (exp["T"] > 0)].reset_index(drop=True)
+    exp["atm_iv"] = [metrics.atm_implied_vol(chains[chains["expiry"] == e], spot, T, args.risk_free)
+                     for e, T in zip(exp["expiry"], exp["T"])]
+    exp = exp[np.isfinite(exp["atm_iv"])].reset_index(drop=True)
+    exp["iv_sd"] = exp["atm_iv"] * np.sqrt(exp["T"])
+
+    H = int(max(exp["h"].max(), max(args.horizon)))
+    sims = {}
+    for name, m in (("garch", garch), ("garch_earn", earn)):
+        paths = m.simulate(S0, H, args.paths, np.random.default_rng(args.seed))
+        sims[name] = np.log(paths / S0).std(axis=0)
+    rows = []
+    for target in args.horizon:
+        e = exp.iloc[(exp["h"] - target).abs().argmin()]
+        h = int(e["h"])
+        rows.append({"target": target, "expiry": e["expiry"], "h": h, "cal_days": e["T"] * 365,
+                     "atm_iv": e["atm_iv"], "iv_sd": e["iv_sd"],
+                     "garch_sd": sims["garch"][h], "earn_sd": sims["garch_earn"][h],
+                     "garch_ann": sims["garch"][h] * np.sqrt(252 / h),
+                     "ratio": sims["garch"][h] / e["iv_sd"], "ratio_earn": sims["garch_earn"][h] / e["iv_sd"]})
+    table = pd.DataFrame(rows)
+
+    react = ctx["earnings_days"]
+    upcoming = react[react > last_close]
+    event = None
+    if len(upcoming):
+        d = upcoming[0]
+        h_e = data.trading_days_between(last_close, d)
+        before, after = exp[exp["expiry"] < d], exp[exp["expiry"] >= d]
+        if h_e <= max(args.horizon) and len(before) and len(after):
+            b_, a_ = before.iloc[-1], after.iloc[0]
+            ca = chains[(chains["expiry"] == a_["expiry"])]
+            k = ca["strike"].iloc[(ca["strike"] - spot).abs().argmin()]
+            q = ca[ca["strike"] == k]
+            straddle = float(((q["bid"] + q["ask"]) / 2).sum())
+            past = prices.index[prices.index.isin(react)][-8:]
+            moves = np.log(prices / prices.shift(1)).loc[past]
+            event = {"reaction_day": d, "h": h_e, "before": b_["expiry"], "iv_before": b_["atm_iv"],
+                     "after": a_["expiry"], "iv_after": a_["atm_iv"],
+                     "implied_move": metrics.event_implied_move(b_["atm_iv"], b_["T"], a_["atm_iv"], a_["T"]),
+                     "straddle_pct": straddle / spot, "model_jump": earn.jump_vol,
+                     "past_abs_move": float(moves.abs().mean()), "past_sd": float(np.sqrt((moves**2).mean())),
+                     "n_past": len(past)}
+
+    lines = [f"{ticker} implied vs GARCH-t forecast volatility (quotes {quoted:%Y-%m-%d %H:%M} New York, spot "
+             f"{spot:,.2f}; model fit on {garch.n_obs_} returns to {last_close:%Y-%m-%d}, zero drift, "
+             f"{args.paths:,} paths)", "",
+             markdown_table(table, [
+                 ("target", "target h", "int"), ("expiry", "expiry", "str"), ("h", "trading days", "int"),
+                 ("atm_iv", "ATM IV (ann.)", "rate"), ("iv_sd", "IV sd to expiry", "rate"),
+                 ("garch_sd", "GARCH-t sd", "rate"), ("earn_sd", "garch_earn sd", "rate"),
+                 ("garch_ann", "GARCH-t ann. vol", "rate"), ("ratio", "GARCH/IV", "rate"),
+                 ("ratio_earn", "garch_earn/IV", "rate")]).replace(" 00:00:00", ""), ""]
+    if event:
+        lines += [f"Next earnings reaction day {event['reaction_day']:%Y-%m-%d} ({event['h']} trading days ahead):",
+                  "", markdown_table(pd.DataFrame([event]), [
+                      ("before", "expiry before", "str"), ("iv_before", "IV before", "rate"),
+                      ("after", "expiry after", "str"), ("iv_after", "IV after", "rate"),
+                      ("implied_move", "implied event sd", "rate"), ("straddle_pct", "straddle / S", "rate"),
+                      ("model_jump", "garch_earn jump sd", "rate"),
+                      ("past_abs_move", f"mean |move|, last {event['n_past']}", "rate"),
+                      ("past_sd", f"rms move, last {event['n_past']}", "rate")]).replace(" 00:00:00", ""), ""]
+    else:
+        lines += ["No earnings reaction day within the horizons covered by listed expiries.", ""]
+    outdir = Path(args.outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    (outdir / f"{ticker}_iv.md").write_text("\n".join(lines))
+    table.to_csv(outdir / f"{ticker}_iv.csv", index=False)
+    exp.to_csv(outdir / f"{ticker}_iv_term_structure.csv", index=False)
+    print("\n".join(lines))
+    return {"table": table, "event": event, "term": exp, "garch": garch, "garch_earn": earn}
+
+
 def run_forecast(args: argparse.Namespace) -> dict:
     ticker = args.ticker.upper()
     horizons = sorted(set(args.horizon))
@@ -591,6 +692,8 @@ def main(argv: list[str] | None = None) -> int:
         run_backtest_cmd(args)
     elif args.command == "study":
         run_study(args)
+    elif args.command == "iv":
+        run_iv(args)
     return 0
 
 
