@@ -81,6 +81,11 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("--workers", type=int, default=4)
     st.add_argument("--cache-dir", default=str(data.DEFAULT_CACHE_DIR))
     st.add_argument("--outdir", default="outputs/study")
+    st.add_argument("--start", default=None,
+                    help="first origin date of the main-window run (default: as soon as the window allows)")
+    st.add_argument("--holdout", action="store_true",
+                    help="run the frozen holdout tickers with the main study's settings (see RESULTS.md); "
+                         "sets tickers, earnings tickers, zero drift, window 500, first origin and outdir")
     _add_garch_options(st)
 
     iv = sub.add_parser("iv", help="compare GARCH forecast vol with at-the-money implied vol from option chains")
@@ -105,6 +110,27 @@ def build_parser() -> argparse.ArgumentParser:
     ch.add_argument("--outdir", default="docs/img")
     _add_garch_options(ch)
     return parser
+
+
+# Frozen out-of-sample tickers (RESULTS.md, "Holdout tickers"). Never used to choose a model or setting.
+HOLDOUT_TICKERS = ("INTC", "QCOM", "MU", "TXN", "JPM", "KO", "XOM", "SPY")
+HOLDOUT_NO_EARNINGS = ("SPY",)  # index ETF: no earnings dates, garch_earn is N/A
+HOLDOUT_FIRST_ORIGIN = "2001-01-16"  # NVDA's first origin in the main study
+# What the holdout run may differ from the main study in; everything else must be identical.
+HOLDOUT_OVERRIDES = ("tickers", "earnings_tickers", "drift", "windows", "start", "outdir", "holdout")
+
+
+def holdout_args(args: argparse.Namespace) -> argparse.Namespace:
+    """The holdout study: the given study settings with only HOLDOUT_OVERRIDES replaced."""
+    out = argparse.Namespace(**vars(args))
+    out.tickers = list(HOLDOUT_TICKERS)
+    out.earnings_tickers = [t for t in HOLDOUT_TICKERS if t not in HOLDOUT_NO_EARNINGS]
+    out.drift = ["zero"]
+    out.windows = [data.DEFAULT_WINDOW]
+    out.start = HOLDOUT_FIRST_ORIGIN
+    out.outdir = "outputs/holdout"
+    out.holdout = True
+    return out
 
 
 def _add_garch_options(p: argparse.ArgumentParser) -> None:
@@ -306,7 +332,12 @@ def _study_job(ticker: str, window: int, start, opts: dict) -> pd.DataFrame:
     args = argparse.Namespace(**opts)
     warnings.simplefilter("ignore")
     prices = data.load_prices(ticker, cache_dir=args.cache_dir)
-    ctx = earnings_context(ticker, prices, args.cache_dir) if "garch_earn" in args.model else None
+    ctx = None
+    if "garch_earn" in args.model:
+        # tickers without earnings dates (ETFs) get no events: never invent or guess dates
+        ctx = (earnings_context(ticker, prices, args.cache_dir)
+               if ticker in [t.upper() for t in args.earnings_tickers]
+               else {"earnings_days": pd.DatetimeIndex([]), "trading_days": prices.index})
     models = {f"{m}-{d}": _factory(m, d, args, ctx) for m in args.model for d in args.drift}
     rec = backtest.run_backtest(prices, models, horizons=args.horizon, window=window, step=args.step,
                                 n_paths=args.paths, seed=args.seed, start=start)
@@ -359,12 +390,13 @@ def run_study(args: argparse.Namespace) -> dict:
 
     jobs = []
     for t in tickers:
-        jobs.append((t, main_w, None))
+        jobs.append((t, main_w, args.start))
         # sensitivity runs start where every window has history, on the main run's origin grid
         s_idx = main_w + math.ceil((max_w - main_w) / args.step) * args.step
         for w in windows[1:]:
             if s_idx < len(prices[t]) - min(args.horizon):
-                jobs.append((t, w, prices[t].index[s_idx]))
+                s = prices[t].index[s_idx]
+                jobs.append((t, w, max(s, pd.Timestamp(args.start)) if args.start else s))
     opts = vars(args).copy()
     opts.pop("func", None)
     records = {}
@@ -758,7 +790,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "backtest":
         run_backtest_cmd(args)
     elif args.command == "study":
-        run_study(args)
+        run_study(holdout_args(args) if args.holdout else args)
     elif args.command == "iv":
         run_iv(args)
     elif args.command == "charts":

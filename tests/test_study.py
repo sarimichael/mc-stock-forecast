@@ -181,3 +181,50 @@ def test_compare_windows_paired_on_common_origins():
     assert c.loc[5, "diff_pct"] < 0.5
     same = compare_windows({100: recs[100], 101: recs[100]}, step=5, baseline=100)
     assert (same["diff_pct"] == 0).all()
+
+
+# --- holdout run (RESULTS.md, "Holdout tickers") ---------------------------------
+
+def test_holdout_uses_the_main_study_config():
+    from mcf import cli
+
+    main = cli.build_parser().parse_args(["study"])
+    hold = cli.holdout_args(cli.build_parser().parse_args(["study", "--holdout"]))
+    # every setting that shapes a forecast or a score is identical to the main study
+    for key in vars(main):
+        if key not in cli.HOLDOUT_OVERRIDES:
+            assert getattr(hold, key) == getattr(main, key), key
+    assert hold.model == main.model and len(hold.model) == 8
+    assert hold.horizon == [5, 20, 60] and hold.step == 5 and hold.paths == 2000 and hold.seed == 42
+    assert hold.dist == "t" and not hold.asymmetric and hold.block_size is None
+    # the overrides are only what the protocol fixes: holdout tickers, zero drift, the main window
+    assert hold.windows == [main.windows[0]] == [500]
+    assert hold.drift == ["zero"] and "zero" in main.drift
+    assert hold.start == "2001-01-16"
+    assert hold.tickers == ["INTC", "QCOM", "MU", "TXN", "JPM", "KO", "XOM", "SPY"]
+    assert "SPY" not in hold.earnings_tickers and set(hold.earnings_tickers) < set(hold.tickers)
+    assert not set(hold.tickers) & set(main.tickers)  # disjoint from the development tickers
+
+
+def test_holdout_flag_reaches_run_study(monkeypatch):
+    from mcf import cli
+
+    seen = {}
+    monkeypatch.setattr(cli, "run_study", lambda a: seen.setdefault("args", a))
+    cli.main(["study", "--holdout", "--workers", "1"])
+    a = seen["args"]
+    assert a.tickers == list(cli.HOLDOUT_TICKERS) and a.outdir == "outputs/holdout" and a.workers == 1
+
+
+def test_study_start_sets_first_origin_and_no_earnings_for_etfs(tmp_path, fake_download, monkeypatch):
+    from mcf import cli
+
+    monkeypatch.setattr(data, "_download_earnings", lambda t: pytest.fail("ETF earnings must not be fetched"))
+    res = cli.run_study(cli.build_parser().parse_args([
+        "study", "--tickers", "SPY", "--earnings-tickers", "--model", "garch", "garch_earn", "--drift", "zero",
+        "--windows", "300", "--horizon", "5", "--step", "20", "--paths", "100", "--workers", "1",
+        "--start", "2023-06-01", "--cache-dir", str(tmp_path / "data"), "--outdir", str(tmp_path / "out")]))
+    rec = res["records"][("SPY", 300)]
+    assert rec["origin"].min() >= pd.Timestamp("2023-06-01")
+    g = rec.pivot(index="origin_idx", columns="model", values="crps_log")
+    np.testing.assert_allclose(g["garch_earn-zero"], g["garch-zero"])  # no events -> identical to garch
