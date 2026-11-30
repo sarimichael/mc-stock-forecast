@@ -43,6 +43,7 @@ earnings-window subgroups (94–98), and the "no earnings" 60-day subgroups (5�
   - The 20/60-day gains do meet "better on average", but they are a tenth of a percent, and no ticker's gain is significant (smallest p = 0.14).
   - Window 2000 is similar: +0.07%, −0.06% and −0.23%, nothing significant.
   - So 500 stays the default and CLAUDE.md is unchanged. The full tables are in `outputs/window_garch/tables.md` and summarized in RESULTS.md.
+- Earnings implied move, revised after seeing the data (Part 5). NVDA's IV term structure falls with maturity: 57.9% at Feb-19 against 56.6% at Mar-19. So the constant-vol method has no solution (IV_after < IV_before). The primary estimate is now the forward-variance excess: σ_E² = ΔT · (f_event − ½(f_prev + f_next)). Here f is the forward variance between consecutive expiries, f_event is the segment that contains the reaction day, and f_prev and f_next are the segments either side (one neighbour is used if only one exists). This allows for a sloping term structure. The constant-vol estimate is still shown and is blank when it has no solution.
 
 
 ## What failed
@@ -662,6 +663,40 @@ Per forecast origin: share of fits with the cap active (non-stationary, persiste
 | SMH | 2000 | garch-historical | 932 | 0.000 | 0.000 | 0.000 |
 | SMH | 2000 | garch-zero | 932 | 0.000 | 0.000 | 0.000 |
 
+
+## Implied volatility vs GARCH-t (NVDA, `mcf iv`)
+
+NVDA implied vs GARCH-t forecast volatility (quotes 2026-11-29 20:48 New York, spot 150.49; model fit on 500 returns to 2026-11-27, zero drift, 50,000 paths)
+
+| target h | expiry | trading days | ATM IV (ann.) | IV sd to expiry | GARCH-t sd | garch_earn sd | GARCH-t ann. vol | GARCH/IV | garch_earn/IV |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 5 | 2026-12-04 | 5 | 1.022 | 0.117 | 0.161 | 0.161 | 1.140 | 1.370 | 1.370 |
+| 20 | 2026-12-24 | 19 | 0.695 | 0.181 | 0.239 | 0.239 | 0.871 | 1.319 | 1.319 |
+| 60 | 2027-02-19 | 56 | 0.579 | 0.274 | 0.308 | 0.308 | 0.653 | 1.123 | 1.123 |
+
+Next earnings reaction day 2027-02-25 (60 trading days ahead):
+
+| expiry before | IV before | expiry after | IV after | implied event sd (fwd var) | implied event sd (flat vol) | straddle / S | garch_earn jump sd | mean |move|, last 8 | rms move, last 8 |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 2027-02-19 | 0.579 | 2027-03-19 | 0.566 | 0.057 |  | 0.245 | 0.044 | 0.043 | 0.052 |
+
+How to read this:
+- **sd to expiry:** the standard deviation of log(S_T/S0) from the option's ATM implied vol
+  (IV·sqrt(T), calendar time) and from the model's simulated paths (h trading days). It needs no
+  annualization convention.
+- **GARCH-t is above the market:** its forecast vol is 1.37× the ATM IV at 5 days, 1.32× at 20 and
+  1.12× at 60. NVDA's large recent moves push GARCH's conditional vol to 127%/yr for the next day,
+  and it mean-reverts toward its 48%/yr long-run level more slowly than the market's term structure
+  (102% → 58%).
+- **garch_earn equals GARCH-t here:** the next earnings reaction day (2027-02-25) falls after the
+  56-trading-day expiry, so no jump enters any of the three horizons.
+- **Earnings move:** the options price the move at about 5.7% (one sd, from the forward-variance
+  bump in the Feb-19 → Mar-19 segment). That compares with garch_earn's 4.4%, fitted from the 8
+  earnings days in its 500-day window, and NVDA's realized rms of 5.2% over its last 8 reports. The
+  flat-vol method gives no answer because IV falls with maturity. The straddle (24.5% of spot)
+  prices the whole 76 trading days to the Mar-19 expiry, not just the event.
+- **Caveat:** this is a single snapshot of Friday 2026-11-27's closing quotes (pulled Sunday
+  evening; Friday was a half-day session). It is one comparison, not a backtest.
 
 ## Summary in plain English
 

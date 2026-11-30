@@ -76,3 +76,14 @@ def test_iv_command(tmp_path, fake_download, monkeypatch, capsys):
     assert ev is not None and ev["implied_move"] == pytest.approx(jump, abs=0.01)
     md = (tmp_path / "iv" / "NVDA_iv.md").read_text()
     assert "ATM IV" in md and "implied event sd" in md
+
+
+def test_forward_variance_event_move_with_sloping_term_structure():
+    # forward variance declines with maturity; one event of sd 6% sits in the third segment
+    T = np.array([0.05, 0.10, 0.20, 0.30, 0.40])
+    fwd = np.array([0.40, 0.36, 0.32, 0.28, 0.24])  # per-segment base forward variance
+    w = np.cumsum(fwd * np.diff(np.r_[0.0, T]))
+    w[3:] += 0.06**2  # the event between expiry 2 and 3
+    iv = np.sqrt(w / T)
+    assert metrics.event_move_forward_variance(T, iv, 3) == pytest.approx(0.06, rel=0.05)
+    assert np.isnan(metrics.event_move_forward_variance(T, np.sqrt(np.cumsum(fwd * 0.1) / T), 3))  # no bump

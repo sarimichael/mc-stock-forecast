@@ -572,9 +572,11 @@ def run_iv(args: argparse.Namespace) -> dict:
             straddle = float(((q["bid"] + q["ask"]) / 2).sum())
             past = prices.index[prices.index.isin(react)][-8:]
             moves = np.log(prices / prices.shift(1)).loc[past]
+            i_after = int(after.index[0])
             event = {"reaction_day": d, "h": h_e, "before": b_["expiry"], "iv_before": b_["atm_iv"],
                      "after": a_["expiry"], "iv_after": a_["atm_iv"],
-                     "implied_move": metrics.event_implied_move(b_["atm_iv"], b_["T"], a_["atm_iv"], a_["T"]),
+                     "implied_move": metrics.event_move_forward_variance(exp["T"], exp["atm_iv"], i_after),
+                     "implied_move_flat": metrics.event_implied_move(b_["atm_iv"], b_["T"], a_["atm_iv"], a_["T"]),
                      "straddle_pct": straddle / spot, "model_jump": earn.jump_vol,
                      "past_abs_move": float(moves.abs().mean()), "past_sd": float(np.sqrt((moves**2).mean())),
                      "n_past": len(past)}
@@ -593,7 +595,9 @@ def run_iv(args: argparse.Namespace) -> dict:
                   "", markdown_table(pd.DataFrame([event]), [
                       ("before", "expiry before", "str"), ("iv_before", "IV before", "rate"),
                       ("after", "expiry after", "str"), ("iv_after", "IV after", "rate"),
-                      ("implied_move", "implied event sd", "rate"), ("straddle_pct", "straddle / S", "rate"),
+                      ("implied_move", "implied event sd (fwd var)", "rate"),
+                      ("implied_move_flat", "implied event sd (flat vol)", "rate"),
+                      ("straddle_pct", "straddle / S", "rate"),
                       ("model_jump", "garch_earn jump sd", "rate"),
                       ("past_abs_move", f"mean |move|, last {event['n_past']}", "rate"),
                       ("past_sd", f"rms move, last {event['n_past']}", "rate")]).replace(" 00:00:00", ""), ""]

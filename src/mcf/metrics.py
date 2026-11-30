@@ -185,3 +185,27 @@ def event_implied_move(iv_before: float, T_before: float, iv_after: float, T_aft
     """
     x = T_after * (iv_after**2 - iv_before**2)
     return float(np.sqrt(x)) if x > 0 else float("nan")
+
+
+def event_move_forward_variance(T, iv, i_after: int) -> float:
+    """Event log-move sd from the forward-variance bump in an IV term structure.
+
+    ``T`` (years) and ``iv`` are sorted by expiry; the event falls between
+    expiry ``i_after - 1`` and ``i_after``. Forward variance f_k = (w_k -
+    w_{k-1}) / (T_k - T_{k-1}) with total variance w = iv^2 T. The event
+    variance is the event segment's excess over the mean of its neighbouring
+    segments, times its length; this allows for a sloping term structure.
+    NaN if there is no excess or no neighbour.
+    """
+    T, iv = np.asarray(T, dtype=float), np.asarray(iv, dtype=float)
+    w = iv**2 * T
+    f = np.full(T.size, np.nan)
+    f[1:] = np.diff(w) / np.diff(T)
+    j = int(i_after)
+    if j < 1 or j >= T.size:
+        return float("nan")
+    neigh = [f[k] for k in (j - 1, j + 1) if 1 <= k < T.size]
+    if not neigh:
+        return float("nan")
+    excess = (f[j] - np.mean(neigh)) * (T[j] - T[j - 1])
+    return float(np.sqrt(excess)) if excess > 0 else float("nan")
