@@ -299,3 +299,64 @@ def vol_term_chart(h_iv, sd_iv, h_model, sd_model, out_path: str | Path, title: 
     ax.legend(loc="upper left", frameon=False, fontsize=8, labelcolor=TEXT)
     ax.set_title(title, loc="left", fontsize=11, color=TEXT)
     return _finish(fig, out_path)
+
+
+def holdout_crps_chart(tests: pd.DataFrame, models: list[str], labels: list[str], out_path: str | Path,
+                       title: str, alpha: float = 0.05) -> Path:
+    """CRPS % vs GBM by horizon, development vs holdout, one panel per model.
+
+    ``tests`` has one row per (family, model, ticker, horizon) with ``family``
+    in {"dev", "holdout"}, ``diff_pct`` and ``p_holm``. Bars are the mean over
+    tickers; each ticker is a dot on its bar, filled when its Holm-adjusted
+    p-value is below ``alpha`` and hollow otherwise.
+    """
+    horizons = sorted(tests["horizon"].unique())
+    fams = [("dev", "Development (NVDA, AMD, SMH)", BLUE), ("holdout", "Holdout (8 tickers)", ORANGE)]
+    fig, axes = plt.subplots(1, len(models), figsize=(4.6 * len(models), 4.4), dpi=150, sharey=True)
+    axes = np.atleast_1d(axes)
+    width = 0.36
+    lo = min(-0.5, float(tests["diff_pct"].min()) * 1.15)
+    hi = max(0.5, float(tests["diff_pct"].max()) * 1.3)
+    for ax, m, lab in zip(axes, models, labels):
+        _style(ax)
+        x = np.arange(len(horizons))
+        ax.axhline(0, color=TEXT_2, linewidth=1, zorder=1)
+        for k, (fam, flab, color) in enumerate(fams):
+            pos = x + (k - 0.5) * width
+            means = []
+            for px, h in zip(pos, horizons):
+                g = tests[(tests["family"] == fam) & (tests["model"] == m) & (tests["horizon"] == h)]
+                v = float(g["diff_pct"].mean()) if len(g) else np.nan
+                means.append(v)
+                if len(g):
+                    jit = np.linspace(-width * 0.28, width * 0.28, len(g)) if len(g) > 1 else np.zeros(1)
+                    sig = (g["p_holm"] < alpha).to_numpy()
+                    ax.scatter(px + jit[sig], g["diff_pct"].to_numpy()[sig], s=14, color=TEXT, zorder=4,
+                               linewidth=0)
+                    ax.scatter(px + jit[~sig], g["diff_pct"].to_numpy()[~sig], s=14, facecolor="white",
+                               edgecolor=TEXT, linewidth=0.9, zorder=4)
+            ax.bar(pos, means, width=width - 0.04, color=color, label=flab, zorder=2)
+            for px, v in zip(pos, means):
+                if np.isfinite(v):
+                    off = -3 if v < 0 else 3
+                    ax.annotate(f"{v:+.1f}%", (px, 0), xytext=(0, -off), textcoords="offset points", ha="center",
+                                va="bottom" if v < 0 else "top", fontsize=7, color=TEXT)
+        ax.set_xticks(x, [f"{h} days" for h in horizons], fontsize=8)
+        ax.set_ylim(lo, hi)
+        ax.set_title(lab, fontsize=9, color=TEXT)
+    axes[0].set_ylabel("Mean CRPS vs GBM, zero drift (%; below 0 = better)", fontsize=8, color=TEXT_2)
+    from matplotlib.lines import Line2D
+
+    handles, labs = axes[0].get_legend_handles_labels()
+    handles += [Line2D([], [], marker="o", linestyle="", color=TEXT, markersize=4),
+                Line2D([], [], marker="o", linestyle="", markerfacecolor="white", markeredgecolor=TEXT, markersize=4)]
+    labs += ["ticker, significant after Holm (p < 0.05)", "ticker, not significant"]
+    fig.suptitle(title, x=0.01, ha="left", fontsize=11, color=TEXT)
+    fig.tight_layout(rect=(0, 0, 1, 0.86))
+    fig.legend(handles, labs, loc="upper left", bbox_to_anchor=(0.01, 0.92), ncol=2, frameon=False, fontsize=8,
+               labelcolor=TEXT)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, facecolor="white")
+    plt.close(fig)
+    return out_path

@@ -12,21 +12,20 @@ advance (INTC, QCOM, MU, TXN, JPM, KO, XOM, SPY).
 
 ## Key findings
 
-- **5 days, confirmed out of sample:** GARCH-type models (GARCH-t, FHS, `garch_earn`) beat GBM's
-  CRPS by 1.3–1.6% on NVDA, AMD and SMH, and by **about 2.6% on all 8 held-out tickers**,
-  significant on every one. Their 95% VaR breaches are also independent over time. GBM's breach
-  rate is roughly right, but its breaches cluster in volatile weeks: the Christoffersen
-  independence test fails on 5–6 of 11 tickers for constant-volatility models, 1–2 for GARCH-type.
-- **20 and 60 days:** at 20 days GARCH-type models are about 1.6–2% better on the held-out tickers,
-  significant on 6 of 8. The main study's "60-day bands are too narrow" did **not** replicate. It came from NVDA,
-  AMD and SMH beating a zero-drift median during their run. The held-out tickers' bands are
-  slightly wide, and two widening fixes (parameter uncertainty, vol-of-vol) made their scores
-  worse, so neither was adopted.
-- **Earnings weeks:** plain GARCH-t's 90% band covered only about 0.66 (NVDA/AMD) and 0.71
-  (holdout) of outcomes in weeks with an earnings report. `garch_earn` (a jump on scheduled
-  earnings days) lifts that to about 0.87 and 0.86. Its 95% VaR is still breached about 7% of the
-  time out of sample (10% on AMD, target 5%), and drawing the jumps from 25 years of past reports
-  did not fix it.
+- **Out of sample, GARCH wins at 5 days.** On 8 held-out tickers, frozen before they were tested,
+  GARCH-type models beat GBM's CRPS by about **2.6%** (1.3–1.6% on NVDA, AMD and SMH). That is
+  significant on 7 of 8 even after a Holm correction for multiple tests; XOM passes only the looser
+  false-discovery-rate test. Their VaR breaches don't cluster either: constant-volatility models
+  fail the Christoffersen independence test on 5–6 of 11 tickers, GARCH-type models on 1–2.
+- **Longer horizons are weaker than they first looked.** At 20 days GARCH-type models are better
+  on average on the holdout (about 1.6–2%), but at most 2 of 8 tickers survive Holm (4–5 survive
+  the false-discovery-rate test). The main study's "60-day bands are too narrow" did not replicate on
+  the holdout (the 90% band covers 0.91 there). It came from NVDA, AMD and SMH out-running a
+  zero-drift median, and the two widening fixes I tried made the holdout scores worse.
+- **Earnings weeks are the open problem.** On the holdout, plain GARCH-t's 90% band caught 0.71 of
+  outcomes in weeks with an earnings report. `garch_earn` (a jump on scheduled earnings days) lifts
+  that to 0.86 (NVDA/AMD: 0.66 → 0.87). But the 95% VaR is still breached about 7% of the time
+  (AMD 10%, target 5%), and drawing the jumps from 25 years of past reports did not fix it.
 
 ![NVDA 60-day forecast fan chart](docs/img/forecast_fan.png)
 
@@ -98,6 +97,13 @@ conditional variance), to stop rare runaway paths (see Limitations).
 
 ## Results
 
+![CRPS vs GBM, development vs holdout](docs/img/holdout_crps.png)
+
+*The bars are the mean CRPS change against GBM (zero drift) over the development tickers (blue)
+and the 8 held-out tickers (orange); each dot is one ticker. Filled dots are significant after a
+Holm correction. The 5-day gain is bigger out of sample and survives the correction almost
+everywhere. At 20 days most tickers lose significance, and at 60 days there is nothing to claim.*
+
 ![CRPS vs GBM by model and horizon](docs/img/crps_vs_gbm.png)
 
 All differences below are CRPS against GBM with zero drift, averaged over NVDA, AMD and SMH (zero
@@ -167,15 +173,19 @@ the 2026-11-27 closing quotes, not a backtest.
 ## Limitations
 
 - **NVDA was chosen in hindsight.** It, AMD and SMH are among the best-performing stocks of the
-  period. That is why historical drift sometimes "wins" the backtest, and why their 60-day bands
-  looked too narrow. The 8-ticker holdout (frozen before it was run) checks the conclusions on
-  stocks without that run. It is still survivors only: large caps that existed from 2001 to today.
-  A fair test would use a universe chosen at each date, including stocks that failed.
+  period, which is why historical drift sometimes "wins" the backtest.
+- **Survivorship.** The holdout is 8 large caps that survived from 2001 to today. Neither sample
+  contains a stock that collapsed or was delisted, which is exactly where volatility models are
+  most tested. A fair test would use a universe chosen at each date.
+- **The 60-day narrowness didn't replicate.** On NVDA, AMD and SMH, GARCH-t's 60-day 90% bands
+  covered only about 0.86; on the holdout they covered 0.91. The shortfall was those three stocks' run
+  against a zero-drift median, not the variance model. Every 60-day result also rests on only
+  100–190 independent periods per ticker.
 - **The drift is noise.** Its standard error over 500 days is about ±35% a year for NVDA. The
   default zero drift avoids the problem rather than solving it.
-- **60-day results are thin.** NVDA and SMH have about 100 non-overlapping 60-day periods, AMD 187,
-  and each held-out ticker 108. Rankings at that horizon are fragile, and several hundred unadjusted
-  p-values are printed across the study and holdout.
+- **Many tests.** The project reports 822 Diebold-Mariano tests. RESULTS.md gives Holm and
+  Benjamini-Hochberg adjusted p-values. The claims above are stated after adjustment, but the
+  per-table p-values are raw.
 - **The variance cap is a safeguard, not a model.** Heavy-tailed GARCH fits can send a few
   simulated paths to absurd prices. AMD in 2016 reached 10²⁰ × S0 before the cap was extended to
   every fit. The cap binds on 0.6% of paths on average, but on more than 1% of paths at up to 13% of
@@ -187,8 +197,8 @@ the 2026-11-27 closing quotes, not a backtest.
   own history suggests.
 - **`garch_earn` was designed in-sample**, after the earnings-week failure showed up on NVDA and
   AMD. The holdout confirms its coverage gain out of sample (7 of 7 tickers). But its overall 5-day
-  lead over plain GARCH-t shrinks there to a small edge, significant only on the three
-  semiconductors with the biggest earnings moves.
+  lead over plain GARCH-t shrinks there to a small edge, which after adjustment is significant
+  only on INTC and QCOM.
 - **Optional models that failed out of sample** (`garch_pu`, `garch_vov`, `garch_earn_emp`) are kept
   for reproducibility and documented in RESULTS.md. They are not recommended.
 - **`garch_earn` assumes earnings dates are known in advance.** That holds for scheduled reports,
@@ -219,6 +229,10 @@ mcf study --holdout
 ```
 
 ```bash
+mcf multitest
+```
+
+```bash
 mcf iv --ticker NVDA
 ```
 
@@ -239,6 +253,8 @@ pytest
   write-up, including every table and the decisions made along the way, is in
   [RESULTS.md](RESULTS.md).
 - `study --holdout`: the same study, once, on the frozen held-out tickers (`outputs/holdout/`).
+- `multitest`: Holm and Benjamini-Hochberg adjustment of every reported Diebold-Mariano test, plus
+  the development-vs-holdout chart.
 - `iv`: the options comparison above.
 - `charts`: regenerates `docs/img/` from the study and iv outputs.
 

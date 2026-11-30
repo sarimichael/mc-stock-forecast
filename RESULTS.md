@@ -145,7 +145,8 @@ The last column is garch_earn in windows without earnings, to show it is not sim
 
 Paired CRPS of garch_earn-zero against garch-zero (holdout, Diebold-Mariano HAC): at 5 days it is
 lower on all 7 tickers (−0.08% to −1.0%), significantly on INTC (−1.0%, p<0.001), QCOM (−0.67%,
-p=0.004) and MU (−0.27%, p=0.048). At 20 and 60 days it is no better (−0.4% to +0.5%, smallest
+p=0.004) and MU (−0.27%, p=0.048; MU does not survive the Benjamini-Hochberg adjustment, see
+"Multiple-testing adjustment"). At 20 and 60 days it is no better (−0.4% to +0.5%, smallest
 p = 0.05, TXN at 60 days, where it is *worse*).
 
 #### What held out of sample, and what didn't
@@ -168,7 +169,8 @@ p = 0.05, TXN at 60 days, where it is *worse*).
 **Stronger than on the development tickers:**
 5. **20 days:** GARCH-type models are significantly better than GBM on 6 of 8 holdout tickers
    (about −1.6% to −2.1%), against 1 of 3 in development. NVDA and AMD were the hard cases, not
-   the typical ones.
+   the typical ones. *After multiple-testing adjustment: 2 of 8 under Holm (JPM, SPY), 4–5 of 8
+   under BH.*
 
 **Did not hold:**
 6. **"Every model is too narrow at 60 days."** On the holdout, GARCH-t's 60-day 90% band covers
@@ -602,7 +604,8 @@ Windows without earnings (mean): garch-zero: cov90 0.929, VaR 0.031; garch_earn-
   is within noise, and per ticker it splits both ways: better on QCOM, MU, KO and TXN (TXN now too
   conservative at 2.0%), worse on INTC (7.2% → 9.3%) and JPM.
 - **CRPS:** no 5-day difference on any ticker (all p > 0.18). It is slightly but significantly
-  worse at 20 or 60 days on INTC and JPM (+0.2%).
+  worse at 20 or 60 days on INTC and JPM (+0.2%). *After adjustment only JPM at 20 days
+  survives.*
 
 **What Stage 4 shows about earnings risk.** Both approaches take the earnings-week 90% band from
 about 0.71 to about 0.86 and roughly halve VaR breaches. Neither gets the 95% VaR breach rate down
@@ -611,6 +614,138 @@ reports instead of about 8 does not close the gap. The remaining shortfall is no
 the jump size better; earnings-week tails are fatter than any single ticker's past says. Every
 earnings subgroup rests on 96–98 independent windows (⚠), so a 7% breach rate is about 7 breaches
 out of 98.
+
+## Multiple-testing adjustment
+
+The study and the stages above print hundreds of Diebold-Mariano p-values, none of them adjusted.
+Here they are adjusted, recomputed from the saved records by `mcf multitest` (outputs in
+`outputs/multitest/`; `dm_tests.csv` has every test with raw, Holm and BH p-values).
+
+- **Holm (family-wise error rate)** within each headline family. Each family is every zero-drift
+  model against GBM with zero drift, per ticker and per horizon:
+  - development: 7 models × 3 tickers × 3 horizons = **63 tests**;
+  - holdout: 7 × 8 × 3, minus SPY's three N/A garch_earn rows = **165 tests**.
+- **Benjamini-Hochberg (false discovery rate)** across **all 822 distinct DM tests reported in
+  this file**: both headline families, the main study against gbm-historical, the window
+  comparisons, garch_earn vs garch, and the Stage 3 and Stage 4 comparisons (including the
+  earnings-window subsets). A comparison that appears in two tables is counted once.
+- Code: `metrics.holm_adjust` and `metrics.benjamini_hochberg_adjust`, unit-tested against
+  hand-computed examples.
+- **Reproducibility note:** the main study was re-run for this (prices re-downloaded from Yahoo,
+  same 2026-11-27 last close).
+  - Every DM p-value in the main-results tables and the holdout reproduced exactly.
+  - In the window-sensitivity table, 55 of 288 p-values moved by up to 0.04 (GARCH-type fits on
+    1000- and 2000-day windows, most likely from tiny differences in the re-downloaded adjusted
+    closes).
+  - Two of those cross 0.05 (SMH, 5 days, window 1000, garch- and garch_earn-historical: 0.049 →
+    0.051). Neither is a headline claim, and neither survives adjustment either way.
+  - The adjusted values below use the re-run.
+
+### How many tests survive
+
+| table in this file | tests | raw p < 0.05 | BH q < 0.05 |
+|---|---:|---:|---:|
+| headline: zero-drift models vs gbm-zero | 228 | 134 | 111 |
+| main study vs gbm-historical | 135 | 40 | 29 |
+| window sensitivity vs window 500 | 288 | 94 | 36 |
+| garch_earn vs garch (holdout) | 21 | 3 | 2 |
+| Stage 3 dev: variants vs garch | 27 | 5 | 0 |
+| Stage 3 holdout: garch_pu vs garch | 24 | 7 | 5 |
+| Stage 4 dev: vs garch_earn | 36 | 8 | 2 |
+| Stage 4 holdout: vs garch_earn | 63 | 11 | 4 |
+| **all** | **822** | **302** | **189** |
+
+With 822 tests, BH at q = 0.05 keeps every test with a raw p up to about 0.011.
+
+### Headline families: raw / Holm / BH p-values
+
+Each cell: CRPS change vs gbm-zero · raw p / **Holm p** (bold when < 0.05) / BH q.
+
+**Development (NVDA, AMD, SMH), Holm over 63 tests**
+
+| model | h | NVDA | AMD | SMH |
+|---|---:|---|---|---|
+| garch-zero | 5 | -1.28% · <.001 / **.025** / .005 | -0.87% · <.001 / **.015** / .003 | -1.60% · <.001 / **.007** / .002 |
+| garch-zero | 20 | -0.14% · .777 / 1.000 / .878 | -0.30% · .315 / 1.000 / .496 | -1.27% · .009 / .383 / .042 |
+| garch-zero | 60 | +0.60% · .435 / 1.000 / .629 | -0.05% · .883 / 1.000 / .941 | -0.81% · .258 / 1.000 / .432 |
+| garch_earn-zero | 5 | -1.65% · <.001 / **.001** / <.001 | -1.49% · <.001 / **<.001** / <.001 | -1.60% · <.001 / **.007** / .002 |
+| garch_earn-zero | 20 | -0.16% · .718 / 1.000 / .835 | -0.45% · .141 / 1.000 / .284 | -1.27% · .009 / .383 / .042 |
+| garch_earn-zero | 60 | +0.85% · .182 / 1.000 / .341 | +0.14% · .659 / 1.000 / .802 | -0.81% · .258 / 1.000 / .432 |
+| fhs-zero | 5 | -1.17% · .004 / .174 / .021 | -0.89% · <.001 / **.023** / .004 | -1.85% · <.001 / **<.001** / <.001 |
+| fhs-zero | 20 | -0.11% · .843 / 1.000 / .922 | -0.29% · .371 / 1.000 / .560 | -1.67% · <.001 / **.041** / .006 |
+| fhs-zero | 60 | +0.50% · .541 / 1.000 / .718 | -0.02% · .948 / 1.000 / .974 | -1.42% · .053 / 1.000 / .140 |
+| block_bootstrap-zero | 5 | -0.34% · .163 / 1.000 / .313 | -0.40% · .006 / .256 / .030 | -0.78% · <.001 / **.036** / .006 |
+| block_bootstrap-zero | 20 | -0.40% · .153 / 1.000 / .303 | -0.20% · .193 / 1.000 / .354 | -1.04% · .002 / .079 / .011 |
+| block_bootstrap-zero | 60 | -0.13% · .689 / 1.000 / .817 | -0.16% · .464 / 1.000 / .651 | -0.70% · .102 / 1.000 / .229 |
+| bootstrap-zero | 5 | -0.33% · .050 / 1.000 / .136 | -0.43% · <.001 / **<.001** / <.001 | -0.28% · <.001 / **.031** / .006 |
+| bootstrap-zero | 20 | -0.14% · .395 / 1.000 / .589 | -0.14% · .148 / 1.000 / .296 | -0.17% · .005 / .212 / .025 |
+| bootstrap-zero | 60 | -0.12% · .442 / 1.000 / .633 | -0.08% · .430 / 1.000 / .626 | -0.12% · .020 / .833 / .073 |
+| gbm_t-zero | 5 | -0.33% · .006 / .275 / .031 | -0.31% · <.001 / **.018** / .003 | -0.14% · .054 / 1.000 / .142 |
+| gbm_t-zero | 20 | -0.00% · .994 / 1.000 / .997 | -0.04% · .542 / 1.000 / .718 | -0.05% · .342 / 1.000 / .532 |
+| gbm_t-zero | 60 | +0.11% · .126 / 1.000 / .266 | +0.05% · .414 / 1.000 / .610 | -0.01% · .754 / 1.000 / .861 |
+| jump-zero | 5 | -0.28% · .108 / 1.000 / .239 | -0.43% · <.001 / **.002** / <.001 | -0.28% · .004 / .179 / .021 |
+| jump-zero | 20 | +0.11% · .511 / 1.000 / .694 | -0.09% · .300 / 1.000 / .480 | -0.16% · .054 / 1.000 / .143 |
+| jump-zero | 60 | +0.44% · .026 / 1.000 / .087 | -0.00% · .965 / 1.000 / .980 | -0.01% · .954 / 1.000 / .974 |
+
+**Holdout (8 tickers), Holm over 165 tests**
+
+| model | h | INTC | QCOM | MU | TXN | JPM | KO | XOM | SPY |
+|---|---:|---|---|---|---|---|---|---|---|
+| garch-zero | 5 | -1.52% · <.001 / **.004** / <.001 | -1.77% · <.001 / **<.001** / <.001 | -1.54% · <.001 / **.028** / .003 | -1.51% · <.001 / **.001** / <.001 | -4.61% · <.001 / **<.001** / <.001 | -2.77% · <.001 / **.003** / <.001 | -2.18% · .001 / .146 / .010 | -4.67% · <.001 / **<.001** / <.001 |
+| garch-zero | 20 | -0.69% · .110 / 1.000 / .243 | -0.82% · .070 / 1.000 / .169 | -1.45% · .012 / .886 / .050 | -1.32% · .003 / .269 / .018 | -4.03% · <.001 / **.017** / .002 | -1.38% · .027 / 1.000 / .090 | -1.62% · .006 / .486 / .030 | -3.44% · <.001 / **<.001** / <.001 |
+| garch-zero | 60 | -0.13% · .835 / 1.000 / .919 | -0.22% · .710 / 1.000 / .832 | -0.34% · .692 / 1.000 / .819 | -0.98% · .098 / 1.000 / .223 | -3.82% · .019 / 1.000 / .068 | -1.29% · .113 / 1.000 / .247 | -1.32% · .063 / 1.000 / .162 | -2.33% · .004 / .349 / .022 |
+| garch_earn-zero | 5 | -2.50% · <.001 / **<.001** / <.001 | -2.43% · <.001 / **<.001** / <.001 | -1.80% · <.001 / **.004** / <.001 | -1.79% · <.001 / **<.001** / <.001 | -4.76% · <.001 / **<.001** / <.001 | -2.85% · <.001 / **.003** / <.001 | -2.27% · <.001 / .088 / .006 | N/A |
+| garch_earn-zero | 20 | -1.08% · .013 / .946 / .053 | -1.08% · .010 / .745 / .043 | -1.24% · .031 / 1.000 / .099 | -1.19% · .004 / .349 / .022 | -4.08% · <.001 / **.014** / .002 | -1.14% · .056 / 1.000 / .146 | -1.57% · .007 / .561 / .034 | N/A |
+| garch_earn-zero | 60 | +0.01% · .986 / 1.000 / .993 | +0.01% · .980 / 1.000 / .990 | -0.27% · .754 / 1.000 / .861 | -0.49% · .344 / 1.000 / .533 | -3.80% · .019 / 1.000 / .068 | -0.95% · .201 / 1.000 / .364 | -1.18% · .095 / 1.000 / .218 | N/A |
+| fhs-zero | 5 | -1.47% · <.001 / **.016** / .002 | -1.84% · <.001 / **<.001** / <.001 | -1.54% · <.001 / **.032** / .003 | -1.64% · <.001 / **<.001** / <.001 | -4.64% · <.001 / **<.001** / <.001 | -2.81% · <.001 / **<.001** / <.001 | -2.25% · <.001 / .084 / .006 | -5.13% · <.001 / **<.001** / <.001 |
+| fhs-zero | 20 | -0.75% · .091 / 1.000 / .213 | -0.77% · .104 / 1.000 / .232 | -1.59% · .006 / .472 / .030 | -1.48% · <.001 / .086 / .006 | -4.10% · <.001 / **.016** / .002 | -1.52% · .017 / 1.000 / .063 | -1.73% · .003 / .251 / .016 | -4.45% · <.001 / **<.001** / <.001 |
+| fhs-zero | 60 | -0.29% · .644 / 1.000 / .793 | -0.21% · .748 / 1.000 / .858 | -0.54% · .508 / 1.000 / .691 | -1.40% · .023 / 1.000 / .079 | -3.92% · .017 / 1.000 / .064 | -1.65% · .056 / 1.000 / .147 | -1.32% · .068 / 1.000 / .168 | -3.99% · <.001 / **.001** / <.001 |
+| block_bootstrap-zero | 5 | -0.78% · .012 / .886 / .050 | -1.09% · <.001 / **.032** / .003 | -0.31% · .121 / 1.000 / .260 | -0.77% · .002 / .201 / .014 | -1.75% · .007 / .561 / .034 | -1.41% · <.001 / **.015** / .002 | -1.44% · <.001 / **.007** / <.001 | -2.15% · <.001 / **.007** / <.001 |
+| block_bootstrap-zero | 20 | -1.11% · <.001 / **.013** / .002 | -0.80% · .016 / 1.000 / .062 | -0.72% · .003 / .251 / .016 | -1.14% · .001 / .133 / .009 | -2.34% · <.001 / .051 / .005 | -1.71% · <.001 / **.004** / <.001 | -2.02% · <.001 / **.002** / <.001 | -2.68% · <.001 / **.004** / <.001 |
+| block_bootstrap-zero | 60 | -1.07% · .003 / .265 / .017 | -0.91% · .043 / 1.000 / .120 | -0.34% · .239 / 1.000 / .411 | -1.47% · .003 / .299 / .020 | -1.97% · .016 / 1.000 / .063 | -1.75% · .001 / .146 / .010 | -2.46% · <.001 / **.026** / .003 | -2.72% · <.001 / **.006** / <.001 |
+| bootstrap-zero | 5 | -0.32% · .034 / 1.000 / .104 | -0.48% · <.001 / **.011** / .001 | -0.10% · .129 / 1.000 / .269 | -0.38% · <.001 / **.014** / .002 | -0.66% · <.001 / .068 / .006 | -0.81% · <.001 / **<.001** / <.001 | -0.64% · <.001 / **<.001** / <.001 | -1.06% · <.001 / **<.001** / <.001 |
+| bootstrap-zero | 20 | -0.17% · .035 / 1.000 / .106 | +0.01% · .924 / 1.000 / .963 | -0.08% · .067 / 1.000 / .167 | -0.12% · .088 / 1.000 / .208 | -0.22% · .002 / .151 / .010 | -0.43% · <.001 / **.002** / <.001 | -0.21% · <.001 / .073 / .006 | -0.49% · <.001 / **.002** / <.001 |
+| bootstrap-zero | 60 | -0.12% · .078 / 1.000 / .187 | -0.00% · .971 / 1.000 / .983 | -0.02% · .578 / 1.000 / .745 | -0.07% · .291 / 1.000 / .471 | -0.06% · .250 / 1.000 / .424 | -0.25% · .022 / 1.000 / .077 | -0.12% · .007 / .589 / .036 | -0.32% · .001 / .123 / .009 |
+| gbm_t-zero | 5 | -0.36% · .028 / 1.000 / .091 | -0.56% · <.001 / **.018** / .002 | -0.09% · .278 / 1.000 / .455 | -0.38% · <.001 / **.014** / .002 | -0.93% · .010 / .785 / .046 | -0.92% · <.001 / **<.001** / <.001 | -0.77% · <.001 / **.002** / <.001 | -1.11% · <.001 / **.018** / .002 |
+| gbm_t-zero | 20 | -0.21% · .039 / 1.000 / .113 | -0.16% · .120 / 1.000 / .259 | -0.02% · .681 / 1.000 / .817 | -0.15% · .038 / 1.000 / .111 | -0.65% · .004 / .325 / .021 | -0.57% · <.001 / **.002** / <.001 | -0.44% · .001 / .133 / .009 | -0.63% · .003 / .251 / .016 |
+| gbm_t-zero | 60 | -0.15% · .196 / 1.000 / .357 | +0.01% · .910 / 1.000 / .961 | -0.01% · .869 / 1.000 / .932 | -0.08% · .111 / 1.000 / .243 | -0.37% · .047 / 1.000 / .129 | -0.32% · .005 / .395 / .025 | -0.17% · .190 / 1.000 / .351 | -0.28% · .129 / 1.000 / .268 |
+| jump-zero | 5 | -0.23% · .202 / 1.000 / .364 | -0.63% · <.001 / **.010** / .001 | -0.02% · .778 / 1.000 / .878 | -0.38% · .002 / .155 / .011 | -0.76% · .006 / .510 / .031 | -0.85% · <.001 / **<.001** / <.001 | -0.73% · <.001 / **.003** / <.001 | -1.27% · <.001 / **.001** / <.001 |
+| jump-zero | 20 | -0.10% · .293 / 1.000 / .471 | +0.08% · .522 / 1.000 / .705 | +0.10% · .164 / 1.000 / .315 | +0.03% · .795 / 1.000 / .892 | -0.14% · .351 / 1.000 / .542 | -0.36% · .001 / .135 / .009 | -0.29% · .005 / .407 / .026 | -0.88% · <.001 / **<.001** / <.001 |
+| jump-zero | 60 | +0.04% · .678 / 1.000 / .817 | +0.30% · .036 / 1.000 / .109 | +0.16% · .092 / 1.000 / .213 | +0.23% · .069 / 1.000 / .169 | +0.32% · .063 / 1.000 / .161 | +0.07% · .635 / 1.000 / .783 | +0.15% · .109 / 1.000 / .240 | -0.48% · <.001 / .053 / .005 |
+
+### Which headline claims survive
+
+1. **5-day: GARCH-type models beat GBM — survives.**
+   - On the holdout, garch and fhs survive Holm on 7 of 8 tickers and garch_earn on 6 of 7. The
+     one that drops is **XOM** (Holm p 0.146 for garch, 0.088 for garch_earn), which still passes
+     BH (q 0.010 / 0.006).
+   - In development, garch and garch_earn survive Holm on 3 of 3, and fhs on 2 of 3 (NVDA Holm
+     p 0.174).
+   - This is the result that holds up under every correction.
+2. **20-day: "significantly better on 6 of 8 holdout tickers" — weakened.** Under Holm only **JPM
+   and SPY** survive for garch (and fhs; JPM only for garch_earn). Under BH it is 4 of 8 (garch),
+   5 of 8 (fhs) and 4 of 7 (garch_earn). In development, SMH survives BH for all three but Holm
+   only for fhs (0.041). Honest version: GARCH-type models are better on average at 20 days, and
+   reliably so only on the calmest names.
+3. **60-day: no model beats GBM — confirmed.** No GARCH-type result survives Holm on either sample.
+   The block bootstrap's "7 of 8 on the holdout" falls to 2 of 8 under Holm (XOM, SPY) and 5 of 8
+   under BH.
+4. **garch_earn beats garch at 5 days on INTC, QCOM, MU (holdout).** INTC (q 0.004) and QCOM
+   (q 0.023) survive BH; **MU (q 0.132) does not**.
+5. **Stage 3: garch_pu is worse on the holdout — survives in part.** 5 of the 7 raw rejections
+   survive BH (JPM at 5 and 20 days, MU at 5, SPY at 5 and 20); the two 60-day ones do not. It
+   never beats garch either way, so the decision is unchanged.
+6. **Stage 4: garch_earn_emp vs garch_earn.**
+   - Of its 12 raw rejections, only JPM at 20 days survives BH (worse: q 0.020 overall, 0.042
+     in earnings windows). The 60-day INTC/JPM differences do not.
+   - The development differences that drove the flavour choice (AMD) do not survive either.
+   - "No improvement" stands; "significantly worse at 20/60 on INTC and JPM" should read "worse
+     at 20 days on JPM".
+7. **Earnings-window gains of garch_earn over garch survive where they were large:** AMD 5 days
+   (q 0.009), INTC (0.020) and QCOM (0.010) in the Stage 4 tables.
+8. **Window decision: AMD window 1000 worse at 5 days** (raw p 0.007) survives BH (q 0.033), so
+   the reason for keeping 500 days stands.
+9. **Main study vs gbm-historical:** 29 of 40 raw rejections survive BH.
 
 ## Decisions made
 
@@ -695,6 +830,12 @@ out of 98.
 - **Stage 5: charts.** The underlying numbers of the five README charts did not change. The
   development rerun reproduced the main study's zero-drift numbers exactly, and the new models are
   not in the charted set, so the charts were not regenerated.
+- **Multiple testing (after Stage 5).** Holm within the two headline families (development 63
+  tests, holdout 165) and Benjamini-Hochberg across all 822 reported DM tests. Why Holm for the
+  headline: those are the claims the README makes, so they should hold family-wise. Why BH for the
+  rest: with 822 tests a family-wise bound is too strict to be informative. Outcome: the 5-day
+  claim survives both; the 20-day holdout claim and garch_earn's MU edge do not survive Holm. The
+  README now states the adjusted results.
 - **New models are not added to the study's default model list.** `MODELS` stays the eight from
   the main study; `garch_pu`, `garch_vov` and `garch_earn_emp` are in `VARIANTS`. Re-running
   `mcf study` therefore reproduces the published tables.

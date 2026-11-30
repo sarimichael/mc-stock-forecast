@@ -143,3 +143,52 @@ def test_christoffersen_size_and_power():
         state = state if rng.random() < 0.97 else 1 - state
         hits.append(rng.random() < (0.01 if state == 0 else 0.09))
     assert christoffersen_independence(hits)[1] < 0.05
+
+
+# --- multiple-testing adjustments (hand-computed examples) ------------------------
+
+from mcf.metrics import benjamini_hochberg_adjust, holm_adjust
+
+
+def test_holm_by_hand():
+    # p = [0.01, 0.04, 0.03, 0.005], m = 4. Sorted: 0.005, 0.01, 0.03, 0.04
+    # times (m - j + 1) = 4, 3, 2, 1:     0.020, 0.030, 0.060, 0.040
+    # running max:                         0.020, 0.030, 0.060, 0.060
+    # back in input order -> [0.03, 0.06, 0.06, 0.02]
+    np.testing.assert_allclose(holm_adjust([0.01, 0.04, 0.03, 0.005]), [0.03, 0.06, 0.06, 0.02])
+
+
+def test_bh_by_hand():
+    # same p. Sorted: 0.005, 0.01, 0.03, 0.04; m p / j = 0.020, 0.020, 0.040, 0.040
+    # running min from the largest down: 0.020, 0.020, 0.040, 0.040
+    # back in input order -> [0.02, 0.04, 0.04, 0.02]
+    np.testing.assert_allclose(benjamini_hochberg_adjust([0.01, 0.04, 0.03, 0.005]), [0.02, 0.04, 0.04, 0.02])
+
+
+def test_bh_step_up_monotonicity_by_hand():
+    # p = [0.04, 0.045, 0.01], m = 3. Sorted 0.01, 0.04, 0.045 -> m p / j = 0.03, 0.06, 0.045
+    # running min from the top: 0.045 (j=3), min(0.06, 0.045) = 0.045 (j=2), 0.03 (j=1)
+    np.testing.assert_allclose(benjamini_hochberg_adjust([0.04, 0.045, 0.01]), [0.045, 0.045, 0.03])
+    # Holm on the same: sorted 0.01*3 = 0.03, 0.04*2 = 0.08, 0.045*1 = 0.045 -> running max 0.03, 0.08, 0.08
+    np.testing.assert_allclose(holm_adjust([0.04, 0.045, 0.01]), [0.08, 0.08, 0.03])
+
+
+def test_adjustments_edge_cases():
+    # capped at 1, NaN ignored (m counts finite values only), empty input
+    np.testing.assert_allclose(holm_adjust([0.6, 0.7]), [1.0, 1.0])
+    h = holm_adjust([0.01, np.nan, 0.02])  # m = 2: 0.02, then max(0.02, 0.02) = 0.02
+    assert np.isnan(h[1]) and np.allclose(h[[0, 2]], [0.02, 0.02])
+    b = benjamini_hochberg_adjust([np.nan, 0.03, 0.01])  # m = 2: 0.02, 0.03
+    assert np.isnan(b[0]) and np.allclose(b[1:], [0.03, 0.02])
+    assert holm_adjust([]).size == 0 and benjamini_hochberg_adjust([]).size == 0
+    # a single test is unadjusted
+    assert holm_adjust([0.03])[0] == pytest.approx(0.03) == benjamini_hochberg_adjust([0.03])[0]
+
+
+def test_adjustment_ordering_properties():
+    rng = np.random.default_rng(0)
+    p = rng.uniform(0, 0.2, 50)
+    h, b = holm_adjust(p), benjamini_hochberg_adjust(p)
+    assert np.all(b <= h + 1e-15) and np.all(b >= p - 1e-15) and np.all(h >= p - 1e-15)
+    order = np.argsort(p)  # both preserve the ordering of the raw p-values
+    assert np.all(np.diff(h[order]) >= -1e-15) and np.all(np.diff(b[order]) >= -1e-15)

@@ -274,3 +274,45 @@ def test_report_charts(tmp_path):
                                   tmp_path / "c.png", "t")]
     for f in files:
         assert f.exists() and f.stat().st_size > 5000
+
+
+def _write_records(path, prices, names, window=250, seed=1):
+    from mcf.backtest import run_backtest
+    from mcf.simulators import GARCH, GBM
+
+    kinds = {"gbm": lambda d: (lambda: GBM(drift=d)), "garch": lambda d: (lambda: GARCH(drift=d)),
+             "garch_earn": lambda d: (lambda: GARCH(drift=d))}
+    models = {n: kinds[n.rsplit("-", 1)[0]](n.rsplit("-", 1)[1]) for n in names}
+    rec = run_backtest(prices, models, horizons=(5, 20), window=window, step=20, n_paths=200, seed=seed)
+    rec.to_csv(path, index=False)
+
+
+def test_multitest_adjusts_families_and_draws_chart(tmp_path):
+    from conftest import make_prices
+    from mcf import metrics
+
+    sd, hd, cd = tmp_path / "study", tmp_path / "holdout", tmp_path / "img"
+    sd.mkdir(); hd.mkdir()
+    names = ["gbm-historical", "gbm-zero", "garch-zero", "garch_earn-zero"]
+    for i, t in enumerate(["NVDA", "AMD"]):
+        _write_records(sd / f"{t}_w250_records.csv.gz", make_prices(n=900, seed=i, name=t), names)
+    for i, t in enumerate(["KO", "SPY"]):
+        _write_records(hd / f"{t}_w250_records.csv.gz", make_prices(n=900, seed=10 + i, name=t), names[1:])
+    res = cli.run_multitest(cli.build_parser().parse_args([
+        "multitest", "--study-dir", str(sd), "--holdout-dir", str(hd), "--window", "250", "--step", "20",
+        "--outdir", str(tmp_path / "mt"), "--chart-dir", str(cd)]))
+    t = res["tests"]
+    dev, hold = t[t.family == "dev"], t[t.family == "holdout"]
+    assert len(dev) == 2 * 2 * 2  # (garch, garch_earn) x 2 tickers x 2 horizons vs gbm-zero
+    assert len(hold) == 2 * 2 + 1 * 2  # KO: garch + garch_earn; SPY: garch only (garch_earn N/A)
+    assert not ((hold.ticker == "SPY") & hold.model.str.startswith("garch_earn")).any()
+    # Holm within each family only; BH across every test
+    np.testing.assert_allclose(dev["p_holm"], metrics.holm_adjust(dev["p_value"].to_numpy()))
+    np.testing.assert_allclose(hold["p_holm"], metrics.holm_adjust(hold["p_value"].to_numpy()))
+    np.testing.assert_allclose(t["p_bh"], metrics.benjamini_hochberg_adjust(t["p_value"].to_numpy()))
+    assert t.loc[t.family.isna(), "p_holm"].isna().all()
+    assert set(t.group) >= {"main study vs gbm-historical", "garch_earn vs garch (holdout)"}
+    # every test is counted once
+    key = t[["sample", "ticker", "horizon", "window", "subset", "model", "baseline"]]
+    assert not key.duplicated().any()
+    assert (cd / "holdout_crps.png").exists() and (tmp_path / "mt" / "dm_tests.csv").exists()

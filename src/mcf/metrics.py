@@ -178,6 +178,47 @@ def diebold_mariano(d: np.ndarray, lag: int) -> tuple[float, float]:
     return float(stat), float(2.0 * student_t.sf(abs(stat), df=n - 1))
 
 
+def holm_adjust(pvalues) -> np.ndarray:
+    """Holm (1979) step-down adjusted p-values, controlling the family-wise error rate.
+
+    With the m finite p-values sorted ascending, p_(1) <= ... <= p_(m), the
+    adjusted value is max over j <= i of min(1, (m - j + 1) p_(j)). Reject
+    at level a when the adjusted p-value is <= a. NaN inputs stay NaN and do
+    not count towards m. Returned in the input order.
+    """
+    p = np.asarray(pvalues, dtype=float)
+    out = np.full(p.shape, np.nan)
+    ok = np.flatnonzero(np.isfinite(p))
+    m = ok.size
+    if m == 0:
+        return out
+    order = ok[np.argsort(p[ok], kind="stable")]
+    adj = np.minimum(1.0, (m - np.arange(m)) * p[order])
+    out[order] = np.maximum.accumulate(adj)
+    return out
+
+
+def benjamini_hochberg_adjust(pvalues) -> np.ndarray:
+    """Benjamini-Hochberg (1995) adjusted p-values (q-values), controlling the false discovery rate.
+
+    With the m finite p-values sorted ascending, the adjusted value is min
+    over j >= i of min(1, m p_(j) / j). Rejecting where it is <= q keeps the
+    expected share of false discoveries at or below q (for independent or
+    positively dependent tests). NaN inputs stay NaN and do not count
+    towards m. Returned in the input order.
+    """
+    p = np.asarray(pvalues, dtype=float)
+    out = np.full(p.shape, np.nan)
+    ok = np.flatnonzero(np.isfinite(p))
+    m = ok.size
+    if m == 0:
+        return out
+    order = ok[np.argsort(p[ok], kind="stable")]
+    adj = np.minimum(1.0, m * p[order] / np.arange(1, m + 1))
+    out[order] = np.minimum.accumulate(adj[::-1])[::-1]
+    return out
+
+
 # --- options ----------------------------------------------------------------------
 
 

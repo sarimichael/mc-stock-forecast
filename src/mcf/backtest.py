@@ -343,3 +343,20 @@ def cap_summary(records: pd.DataFrame) -> pd.DataFrame:
                     "paths_hit": float(share.mean()),
                     "origins_gt1pct": float((share > 0.01).mean())})
     return pd.DataFrame(out)
+
+
+# --- multiple testing ---------------------------------------------------------------
+
+
+def add_adjusted_pvalues(tests: pd.DataFrame, holm_family: str = "family", p_col: str = "p_value") -> pd.DataFrame:
+    """Add ``p_holm`` (Holm within each ``holm_family`` group) and ``p_bh`` (Benjamini-Hochberg across all rows).
+
+    Rows whose family is missing (NaN) get no Holm value; every finite
+    p-value enters the Benjamini-Hochberg family.
+    """
+    out = tests.copy()
+    out["p_holm"] = np.nan
+    for _, g in out.groupby(holm_family, dropna=True):
+        out.loc[g.index, "p_holm"] = metrics.holm_adjust(g[p_col].to_numpy())
+    out["p_bh"] = metrics.benjamini_hochberg_adjust(out[p_col].to_numpy())
+    return out

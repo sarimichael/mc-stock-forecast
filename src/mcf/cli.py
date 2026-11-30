@@ -100,6 +100,19 @@ def build_parser() -> argparse.ArgumentParser:
     iv.add_argument("--outdir", default="outputs/iv")
     _add_garch_options(iv)
 
+    mt = sub.add_parser("multitest", help="Holm / Benjamini-Hochberg adjustment of every reported Diebold-Mariano "
+                                          "test, and the development-vs-holdout chart")
+    mt.add_argument("--study-dir", default="outputs/study")
+    mt.add_argument("--holdout-dir", default="outputs/holdout")
+    mt.add_argument("--extra", nargs="*", default=[],
+                    help="NAME=DIR:BASELINE[:earnings]: backtest records (DIR/TICKER_records.csv.gz) of later "
+                         "variants, compared against BASELINE (and within earnings windows with :earnings)")
+    mt.add_argument("--window", type=int, default=data.DEFAULT_WINDOW)
+    mt.add_argument("--step", type=int, default=5)
+    mt.add_argument("--cache-dir", default=str(data.DEFAULT_CACHE_DIR))
+    mt.add_argument("--outdir", default="outputs/multitest")
+    mt.add_argument("--chart-dir", default="docs/img")
+
     ch = sub.add_parser("charts", help="README charts from mcf study / mcf iv outputs into docs/img/")
     ch.add_argument("--ticker", default=DEFAULT_TICKER)
     ch.add_argument("--study-dir", default="outputs/study")
@@ -689,6 +702,117 @@ def run_iv(args: argparse.Namespace) -> dict:
     return {"table": table, "event": event, "term": exp, "garch": garch, "garch_earn": earn}
 
 
+def _read_records(directory: Path, pattern: str) -> dict[str, pd.DataFrame]:
+    """Records files ``TICKER_...`` in ``directory`` matching ``pattern``, keyed by ticker."""
+    return {f.name.split("_")[0]: pd.read_csv(f) for f in sorted(Path(directory).glob(pattern))}
+
+
+def _dm(rec: pd.DataFrame, baseline: str, step: int, models=None) -> pd.DataFrame:
+    r = rec if models is None else rec[rec["model"].isin(list(models) + [baseline])]
+    return backtest.compare_crps(r, step, baseline)
+
+
+def collect_dm_tests(args: argparse.Namespace) -> pd.DataFrame:
+    """Every Diebold-Mariano comparison reported in RESULTS.md, recomputed from saved records.
+
+    Columns: group (which table it belongs to), family ("dev" / "holdout" for
+    the headline model-vs-GBM comparisons that get a Holm adjustment, else
+    NaN), sample, ticker, model, baseline, horizon, window, subset, n,
+    diff_pct, p_value. A test that appears in two tables is kept once.
+    """
+    step, w = args.step, args.window
+    rows = []
+
+    def add(df, **cols):
+        if len(df):
+            rows.append(df.assign(**cols))
+
+    dev = _read_records(args.study_dir, f"*_w{w}_records.csv.gz")
+    for t, rec in dev.items():
+        zero = [m for m in rec["model"].unique() if m.endswith("-zero")]
+        add(_dm(rec, "gbm-zero", step, zero), group="headline: zero-drift models vs gbm-zero", family="dev",
+            sample="dev", ticker=t, window=w, subset="all")
+        add(_dm(rec, "gbm-historical", step), group="main study vs gbm-historical", family=np.nan, sample="dev",
+            ticker=t, window=w, subset="all")
+        recs = {int(f.name.split("_w")[1].split("_")[0]): pd.read_csv(f)
+                for f in sorted(Path(args.study_dir).glob(f"{t}_w*_records.csv.gz"))}
+        if len(recs) > 1:
+            c = backtest.compare_windows(recs, step, baseline=w)
+            c = c.rename(columns={"baseline_window": "baseline"}).assign(baseline=lambda d: d["model"] + f" w{w}")
+            add(c, group="window sensitivity vs window 500", family=np.nan, sample="dev", ticker=t, subset="all")
+    hold = _read_records(args.holdout_dir, f"*_w{w}_records.csv.gz")
+    for t, rec in hold.items():
+        models = [m for m in rec["model"].unique() if m.endswith("-zero")]
+        if t in HOLDOUT_NO_EARNINGS:
+            models = [m for m in models if not m.startswith("garch_earn")]  # N/A: no earnings dates
+        r = rec[rec["model"].isin(models)]
+        add(_dm(r, "gbm-zero", step), group="headline: zero-drift models vs gbm-zero", family="holdout",
+            sample="holdout", ticker=t, window=w, subset="all")
+        if t not in HOLDOUT_NO_EARNINGS:
+            add(_dm(rec, "garch-zero", step, ["garch_earn-zero"]), group="garch_earn vs garch (holdout)",
+                family=np.nan, sample="holdout", ticker=t, window=w, subset="all")
+    for spec in args.extra:
+        name, rest = spec.split("=", 1)
+        parts = rest.split(":")
+        directory, baseline, earn = parts[0], parts[1], len(parts) > 2 and parts[2] == "earnings"
+        sample = "holdout" if "holdout" in name else "dev"
+        for t, rec in _read_records(directory, "*_records.csv*").items():
+            add(_dm(rec, baseline, step), group=name, family=np.nan, sample=sample, ticker=t, window=w,
+                subset="all")
+            if earn:
+                prices = data.load_prices(t, cache_dir=args.cache_dir)
+                ann = data.load_earnings_dates(t, cache_dir=args.cache_dir)
+                react = data.earnings_reaction_days(ann, prices.index)
+                fl = backtest.flag_event_windows(rec, prices.index, react, covered=(ann.min(), ann.max()))
+                add(_dm(fl[fl["earnings"] == True], baseline, step), group=name, family=np.nan,  # noqa: E712
+                    sample=sample, ticker=t, window=w, subset="earnings windows")
+    tests = pd.concat(rows, ignore_index=True)
+    pair = [tuple(sorted((a, b))) for a, b in zip(tests["model"], tests["baseline"])]
+    tests["pair"] = [" vs ".join(x) for x in pair]
+    tests = tests.drop_duplicates(["sample", "ticker", "horizon", "window", "subset", "pair"]).drop(columns="pair")
+    return backtest.add_adjusted_pvalues(tests.reset_index(drop=True))
+
+
+def run_multitest(args: argparse.Namespace) -> dict:
+    """Adjust every reported DM p-value; write outputs/multitest/ and the holdout chart."""
+    tests = collect_dm_tests(args)
+    out = Path(args.outdir)
+    out.mkdir(parents=True, exist_ok=True)
+    tests.to_csv(out / "dm_tests.csv", index=False)
+    head = tests[tests["family"].isin(["dev", "holdout"])]
+    lines = ["# Multiple-testing adjustment", "",
+             f"{len(tests)} distinct Diebold-Mariano tests; Holm within the dev ({int((head.family == 'dev').sum())}) "
+             f"and holdout ({int((head.family == 'holdout').sum())}) headline families; Benjamini-Hochberg across all "
+             f"{len(tests)}.", ""]
+    for fam, g in head.groupby("family", sort=False):
+        lines += [f"## {fam}: tickers significantly better / worse than gbm-zero at 5%", "",
+                  "| model | h | n | raw better / worse | Holm better / worse | BH better / worse |",
+                  "|---|---:|---:|---|---|---|"]
+        for (m, h), x in g.groupby(["model", "horizon"]):
+            def cnt(col):
+                s = x[col] < 0.05
+                return f"{int((s & (x.diff_pct < 0)).sum())} / {int((s & (x.diff_pct > 0)).sum())}"
+            lines.append(f"| {m} | {h} | {len(x)} | {cnt('p_value')} | {cnt('p_holm')} | {cnt('p_bh')} |")
+        lines.append("")
+    by_group = tests.groupby("group").agg(tests=("p_value", "size"), raw=("p_value", lambda s: int((s < .05).sum())),
+                                          bh=("p_bh", lambda s: int((s < .05).sum()))).reset_index()
+    lines += ["## All reported tests by table (p < 0.05: raw vs Benjamini-Hochberg)", "",
+              markdown_table(by_group, [("group", "table", "str"), ("tests", "tests", "int"),
+                                        ("raw", "raw p<0.05", "int"), ("bh", "BH q<0.05", "int")]), ""]
+    (out / "tables.md").write_text("\n".join(lines))
+    files = [out / "dm_tests.csv", out / "tables.md"]
+    chart = head[head["model"].isin(["garch-zero", "garch_earn-zero"])]
+    if chart["family"].nunique() == 2:
+        files.append(plots.holdout_crps_chart(
+            chart, ["garch-zero", "garch_earn-zero"], ["GARCH-t", "GARCH-t + earnings jump"],
+            Path(args.chart_dir) / "holdout_crps.png",
+            "CRPS vs GBM by horizon: development tickers vs held-out tickers"))
+    print("\n".join(lines))
+    for f in files:
+        print(f"saved {f}")
+    return {"tests": tests, "files": files}
+
+
 def run_charts(args: argparse.Namespace) -> list[Path]:
     """Regenerate the README charts (PNG) from saved study and implied-vol outputs."""
     ticker = args.ticker.upper()
@@ -829,6 +953,8 @@ def main(argv: list[str] | None = None) -> int:
         run_iv(args)
     elif args.command == "charts":
         run_charts(args)
+    elif args.command == "multitest":
+        run_multitest(args)
     return 0
 
 
