@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 from mcf import backtest, data, metrics, plots
 from mcf.simulators import DRIFTS, FHS, GARCH, GBMT, MODELS, Bootstrap, MertonJump, make_simulator
@@ -62,6 +63,25 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--outdir", default="outputs")
     b.add_argument("--no-plots", action="store_true")
     _add_garch_options(b)
+
+    st = sub.add_parser("study", help="all models x drifts on several tickers: main results, earnings split, "
+                                      "window sensitivity and GARCH cap statistics")
+    st.add_argument("--tickers", nargs="+", default=["NVDA", "AMD", "SMH"])
+    st.add_argument("--earnings-tickers", nargs="*", default=["NVDA", "AMD"],
+                    help="tickers to split by earnings windows (default NVDA AMD)")
+    st.add_argument("--model", choices=MODELS, nargs="+", default=list(MODELS))
+    st.add_argument("--drift", choices=DRIFTS, nargs="+", default=["historical", "zero"])
+    st.add_argument("--risk-free", type=float, default=0.04)
+    st.add_argument("--windows", type=int, nargs="+", default=[500, 1000, 2000],
+                    help="fit windows; the first is the main one (default 500 1000 2000)")
+    st.add_argument("--horizon", type=int, nargs="+", default=list(DEFAULT_HORIZONS))
+    st.add_argument("--step", type=int, default=5)
+    st.add_argument("--paths", type=int, default=2000)
+    st.add_argument("--seed", type=int, default=42)
+    st.add_argument("--workers", type=int, default=4)
+    st.add_argument("--cache-dir", default=str(data.DEFAULT_CACHE_DIR))
+    st.add_argument("--outdir", default="outputs/study")
+    _add_garch_options(st)
     return parser
 
 
@@ -235,6 +255,215 @@ def run_backtest_cmd(args: argparse.Namespace) -> dict:
     return {"records": records, "summary": summary, "comparison": comparison, "files": files}
 
 
+def _study_job(ticker: str, window: int, start, opts: dict) -> pd.DataFrame:
+    """One (ticker, window) backtest of every model x drift; runs in a worker process."""
+    import warnings
+
+    args = argparse.Namespace(**opts)
+    warnings.simplefilter("ignore")
+    prices = data.load_prices(ticker, cache_dir=args.cache_dir)
+    models = {f"{m}-{d}": _factory(m, d, args) for m in args.model for d in args.drift}
+    rec = backtest.run_backtest(prices, models, horizons=args.horizon, window=window, step=args.step,
+                                n_paths=args.paths, seed=args.seed, start=start)
+    rec.insert(0, "ticker", ticker)
+    rec.insert(1, "window", window)
+    return rec
+
+
+def _fmt(v, kind: str) -> str:
+    if v is None or (isinstance(v, float) and not np.isfinite(v)):
+        return ""
+    if kind == "int":
+        return f"{int(v)}"
+    if kind == "pct":
+        return f"{v:+.1f}%"
+    if kind == "crps":
+        return f"{v:.4f}"
+    if kind == "p":
+        return f"{v:.3f}"
+    if kind == "rate":
+        return f"{v:.3f}"
+    return str(v)
+
+
+def markdown_table(df: pd.DataFrame, cols: list[tuple[str, str, str]]) -> str:
+    """Markdown table; ``cols`` are (column, header, kind) with kind in int/pct/crps/p/rate/str."""
+    head = "| " + " | ".join(h for _, h, _ in cols) + " |"
+    sep = "|" + "|".join("---:" if k not in ("str",) else "---" for _, _, k in cols) + "|"
+    rows = ["| " + " | ".join(_fmt(r[c], k) for c, _, k in cols) + " |" for _, r in df.iterrows()]
+    return "\n".join([head, sep, *rows])
+
+
+def _flag(n_indep) -> str:
+    return "⚠" if n_indep < backtest.LOW_N_INDEP else ""
+
+
+def run_study(args: argparse.Namespace) -> dict:
+    """Main results, earnings split, window sensitivity and cap statistics; writes outputs/study/."""
+    import math
+    from concurrent.futures import ProcessPoolExecutor
+
+    outdir = Path(args.outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    tickers = [t.upper() for t in args.tickers]
+    earn_tickers = [t.upper() for t in args.earnings_tickers if t.upper() in tickers]
+    windows = list(dict.fromkeys(args.windows))
+    main_w, max_w = windows[0], max(windows)
+    prices = {t: data.load_prices(t, cache_dir=args.cache_dir) for t in tickers}  # fill the cache once
+    earnings = {t: data.load_earnings_dates(t, cache_dir=args.cache_dir) for t in earn_tickers}
+
+    jobs = []
+    for t in tickers:
+        jobs.append((t, main_w, None))
+        # sensitivity runs start where every window has history, on the main run's origin grid
+        s_idx = main_w + math.ceil((max_w - main_w) / args.step) * args.step
+        for w in windows[1:]:
+            if s_idx < len(prices[t]) - min(args.horizon):
+                jobs.append((t, w, prices[t].index[s_idx]))
+    opts = vars(args).copy()
+    opts.pop("func", None)
+    records = {}
+    if args.workers > 1:
+        with ProcessPoolExecutor(max_workers=args.workers) as ex:
+            futs = {ex.submit(_study_job, t, w, st, opts): (t, w) for t, w, st in jobs}
+            for f, key in futs.items():
+                records[key] = f.result()
+    else:
+        for t, w, st in jobs:
+            records[(t, w)] = _study_job(t, w, st, opts)
+    for (t, w), rec in records.items():
+        rec.to_csv(outdir / f"{t}_w{w}_records.csv.gz", index=False)
+
+    baseline = f"{args.model[0]}-{args.drift[0]}"
+    out = ["# Study tables", "",
+           f"Models: {', '.join(args.model)}; drifts: {', '.join(args.drift)}; origins every {args.step} "
+           f"trading days; {args.paths:,} paths; seed {args.seed}. ⚠ = fewer than {backtest.LOW_N_INDEP} "
+           "non-overlapping origins.", ""]
+
+    # 1. main results (main window, all origins)
+    mains, comps = [], []
+    for t in tickers:
+        rec = records[(t, main_w)]
+        summ = backtest.summarize(rec, args.step)
+        comp = backtest.compare_crps(rec, args.step, baseline)
+        summ = summ.merge(comp[["model", "horizon", "diff_pct", "p_value"]], on=["model", "horizon"], how="left")
+        summ.loc[summ["model"] == baseline, "diff_pct"] = 0.0
+        summ.insert(0, "ticker", t)
+        summ["flag"] = summ["n_indep"].map(_flag)
+        mains.append(summ)
+        comp.insert(0, "ticker", t)
+        comps.append(comp)
+    main = pd.concat(mains, ignore_index=True)
+    main.to_csv(outdir / "main_summary.csv", index=False)
+    cols = [("model", "model", "str"), ("n_indep", "n_ind", "int"), ("flag", "", "str"),
+            ("cov50", "cov50", "rate"), ("cov90", "cov90", "rate"), ("var_rate", "VaR95", "rate"),
+            ("kupiec_p", "kupiec_p", "p"), ("pit_mean", "pit_mean", "rate"), ("pit_sd", "pit_sd", "rate"),
+            ("ks_p", "ks_p", "p"), ("crps", "CRPS", "crps"), ("diff_pct", f"vs {baseline}", "pct"),
+            ("p_value", "DM p", "p")]
+    out += [f"## 1. Main results (window {main_w}, all origins)", "",
+            "Targets: cov50 0.50, cov90 0.90, VaR95 0.05, pit_mean 0.50, pit_sd 0.289. `vs` is the mean CRPS "
+            f"difference against {baseline} (negative = better); DM p is the Diebold-Mariano HAC p-value.", ""]
+    for t in tickers:
+        for h in sorted(main["horizon"].unique()):
+            g = main[(main["ticker"] == t) & (main["horizon"] == h)].sort_values("crps")
+            span = records[(t, main_w)]
+            out += [f"### {t}, h = {h}d (origins {span['origin'].min():%Y-%m-%d} to {span['origin'].max():%Y-%m-%d})",
+                    "", markdown_table(g, cols), ""]
+
+    # ranking across tickers
+    rank = (main.groupby(["horizon", "model"])
+            .agg(mean_diff_pct=("diff_pct", "mean"), mean_cov90=("cov90", "mean"), mean_var=("var_rate", "mean"),
+                 min_n_indep=("n_indep", "min"))
+            .reset_index().sort_values(["horizon", "mean_diff_pct"]))
+    rank["flag"] = rank["min_n_indep"].map(_flag)
+    rank.to_csv(outdir / "ranking.csv", index=False)
+    out += ["## 2. Ranking across tickers", "",
+            f"Mean over {', '.join(tickers)} of the CRPS difference vs {baseline} (equal weight), with mean "
+            "cov90 and VaR95 rate.", ""]
+    for h in sorted(rank["horizon"].unique()):
+        g = rank[rank["horizon"] == h]
+        out += [f"### h = {h}d", "", markdown_table(g, [
+            ("model", "model", "str"), ("mean_diff_pct", f"CRPS vs {baseline}", "pct"),
+            ("mean_cov90", "cov90", "rate"), ("mean_var", "VaR95", "rate"),
+            ("min_n_indep", "min n_ind", "int"), ("flag", "", "str")]), ""]
+
+    # 3. earnings split
+    out += [f"## 3. Earnings windows (window {main_w})", "",
+            "Forecast windows (origin, origin + h] that contain an earnings reaction day vs those that do not.", ""]
+    splits = []
+    for t in earn_tickers:
+        rec = records[(t, main_w)]
+        ann = earnings[t]
+        react = data.earnings_reaction_days(ann, prices[t].index)
+        rec = backtest.flag_event_windows(rec, prices[t].index, react, covered=(ann.min(), ann.max()))
+        sp = backtest.split_summary(rec, args.step)
+        sp.insert(0, "ticker", t)
+        splits.append(sp)
+        wide = sp.pivot_table(index=["model", "horizon"], columns="earnings",
+                              values=["n_indep", "cov90", "var_rate", "crps"]).reset_index()
+        wide.columns = [a if not b and b is not False else f"{a}_{'yes' if b else 'no'}" for a, b in wide.columns]
+        wide["flag"] = [("⚠" if min(a, b) < backtest.LOW_N_INDEP else "")
+                        for a, b in zip(wide["n_indep_yes"], wide["n_indep_no"])]
+        for h in sorted(wide["horizon"].unique()):
+            g = wide[wide["horizon"] == h].sort_values("model")
+            out += [f"### {t}, h = {h}d ({len(react)} reaction days)", "", markdown_table(g, [
+                ("model", "model", "str"), ("n_indep_yes", "n_ind earn", "int"), ("n_indep_no", "n_ind no", "int"),
+                ("flag", "", "str"), ("cov90_yes", "cov90 earn", "rate"), ("cov90_no", "cov90 no", "rate"),
+                ("var_rate_yes", "VaR95 earn", "rate"), ("var_rate_no", "VaR95 no", "rate"),
+                ("crps_yes", "CRPS earn", "crps"), ("crps_no", "CRPS no", "crps")]), ""]
+    if splits:
+        pd.concat(splits, ignore_index=True).to_csv(outdir / "earnings_split.csv", index=False)
+
+    # 4. window sensitivity
+    sens_all = []
+    if len(windows) > 1:
+        out += ["## 4. Fit-window sensitivity (common origins)", ""]
+        for t in tickers:
+            recs = {w: records[(t, w)] for w in windows if (t, w) in records}
+            if len(recs) < 2:
+                continue
+            sens = backtest.window_sensitivity(recs, args.step)
+            sens.insert(0, "ticker", t)
+            sens_all.append(sens)
+            first = recs[windows[-1]]["origin"].min()
+            for metric, kind, title in (("crps", "crps", "CRPS"), ("cov90", "rate", "cov90"),
+                                        ("var_rate", "rate", "VaR95 rate")):
+                wide = sens.pivot_table(index="model", columns=["horizon", "window"], values=metric)
+                n_ind = sens.groupby("horizon")["n_indep"].min()
+                wide.columns = [f"h{h}/w{w}" for h, w in wide.columns]
+                wide = wide.reset_index()
+                c = [("model", "model", "str")] + [(x, x, kind) for x in wide.columns if x != "model"]
+                note = ", ".join(f"h{h}: n_ind {int(n)}{' ⚠' if n < backtest.LOW_N_INDEP else ''}"
+                                 for h, n in n_ind.items())
+                out += [f"### {t}: {title} by horizon / window (origins from {first:%Y-%m-%d}; {note})", "",
+                        markdown_table(wide, c), ""]
+        if sens_all:
+            pd.concat(sens_all, ignore_index=True).to_csv(outdir / "window_sensitivity.csv", index=False)
+
+    # 5. cap statistics
+    caps = []
+    for (t, w), rec in sorted(records.items()):
+        c = backtest.cap_summary(rec)
+        if len(c):
+            c.insert(0, "window", w)
+            c.insert(0, "ticker", t)
+            caps.append(c)
+    if caps:
+        cap = pd.concat(caps, ignore_index=True)
+        cap.to_csv(outdir / "cap_summary.csv", index=False)
+        out += ["## 5. GARCH volatility cap", "",
+                "Per forecast origin: share of fits with the cap active (non-stationary, persistence >= 0.999), "
+                "mean share of simulated paths on which it bound, and share of origins where it bound on more "
+                "than 1% of paths.", "", markdown_table(cap, [
+                    ("ticker", "ticker", "str"), ("window", "window", "int"), ("model", "model", "str"),
+                    ("origins", "origins", "int"), ("capped_fits", "capped fits", "rate"),
+                    ("paths_hit", "paths hit", "rate"), ("origins_gt1pct", "origins >1% hit", "rate")]), ""]
+
+    (outdir / "tables.md").write_text("\n".join(out))
+    print("\n".join(out))
+    return {"records": records, "main": main, "ranking": rank, "dir": outdir}
+
+
 def run_forecast(args: argparse.Namespace) -> dict:
     ticker = args.ticker.upper()
     horizons = sorted(set(args.horizon))
@@ -316,6 +545,8 @@ def main(argv: list[str] | None = None) -> int:
         run_forecast(args)
     elif args.command == "backtest":
         run_backtest_cmd(args)
+    elif args.command == "study":
+        run_study(args)
     return 0
 
 

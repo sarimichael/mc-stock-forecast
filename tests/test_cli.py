@@ -206,3 +206,27 @@ def test_all_models_available_in_cli():
     assert set(MODELS) == {"gbm", "gbm_t", "jump", "garch", "fhs", "bootstrap", "block_bootstrap"}
     for m in MODELS:
         assert parse("--model", m).model == m
+
+
+def test_study_command_smoke(tmp_path, fake_download, monkeypatch, capsys):
+    from mcf import data
+
+    def fake_earnings(t):
+        days = pd.bdate_range("2022-01-03", periods=800)[::63]
+        return pd.DataFrame({"date": days.strftime("%Y-%m-%d"), "time": "16:05"})
+
+    monkeypatch.setattr(data, "_download_earnings", fake_earnings)
+    res = cli.run_study(cli.build_parser().parse_args([
+        "study", "--tickers", "NVDA", "SMH", "--model", "gbm", "bootstrap", "garch", "--drift", "historical",
+        "--windows", "100", "200", "--horizon", "5", "20", "--step", "10", "--paths", "100", "--workers", "1",
+        "--cache-dir", str(tmp_path / "data"), "--outdir", str(tmp_path / "study")]))
+    md = (tmp_path / "study" / "tables.md").read_text()
+    for token in ("## 1. Main results", "## 2. Ranking", "## 3. Earnings windows", "### NVDA, h = 5d",
+                  "## 4. Fit-window sensitivity", "## 5. GARCH volatility cap", "⚠"):
+        assert token in md
+    assert "### SMH, h = 5d (" in md and "SMH, h = 5d (" not in md.split("## 3.")[1].split("## 4.")[0]
+    assert set(res["records"]) == {("NVDA", 100), ("NVDA", 200), ("SMH", 100), ("SMH", 200)}
+    assert (tmp_path / "study" / "cap_summary.csv").exists()
+    # sensitivity runs start on the main run's origin grid
+    a, b = res["records"][("NVDA", 100)], res["records"][("NVDA", 200)]
+    assert set(b["origin_idx"]) <= set(a["origin_idx"])
