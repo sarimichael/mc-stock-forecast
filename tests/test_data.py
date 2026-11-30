@@ -144,3 +144,57 @@ def test_gap_warning(prices):
     assert gaps == [(prices.index[299], prices.index[304])]
     with pytest.warns(DataGapWarning, match="1 gap"):
         log_returns(holed)
+
+
+def test_cache_written_during_session_goes_stale_after_close(tmp_path):
+    f = tmp_path / "X.csv"
+    f.write_text("x")
+    written = pd.Timestamp("2026-11-24 11:00", tz=data.MARKET_TZ)  # a Tuesday, mid-session
+    os.utime(f, (written.timestamp(), written.timestamp()))
+    assert data.cache_is_fresh(f, 12, now=pd.Timestamp("2026-11-24 15:00", tz=data.MARKET_TZ))
+    assert not data.cache_is_fresh(f, 12, now=pd.Timestamp("2026-11-24 17:00", tz=data.MARKET_TZ))
+    # written after Friday's close: still fresh on Saturday morning
+    fri = pd.Timestamp("2026-11-27 18:00", tz=data.MARKET_TZ)
+    os.utime(f, (fri.timestamp(), fri.timestamp()))
+    assert data.cache_is_fresh(f, 24, now=pd.Timestamp("2026-11-28 09:00", tz=data.MARKET_TZ))
+
+
+def test_asof_with_time_of_day_excludes_that_days_close(prices):
+    day = prices.index[200]
+    h = history_before(prices, f"{day:%Y-%m-%d} 10:00")
+    assert h.index.max() < day
+    pd.testing.assert_series_equal(h, history_before(prices, day))
+
+
+def test_interior_missing_bar_warns(prices):
+    raw = prices.copy()
+    raw.iloc[100] = np.nan
+    raw.iloc[0] = np.nan  # a leading NaN is harmless and does not warn about gaps
+    with pytest.warns(data.DataGapWarning, match="1 bar"):
+        s = data._clean(raw, "X")
+    assert len(s) == len(prices) - 2
+
+
+def test_stale_cache_used_when_download_fails(tmp_path, fake_download, monkeypatch):
+    first = load_prices("NVDA", cache_dir=tmp_path)
+    old = time.time() - 48 * 3600
+    os.utime(tmp_path / "NVDA.csv", (old, old))
+
+    def broken(ticker):
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr("mcf.data._download", broken)
+    with pytest.warns(data.StaleCacheWarning, match="offline"):
+        again = load_prices("NVDA", cache_dir=tmp_path)
+    pd.testing.assert_series_equal(first, again, check_freq=False)
+    with pytest.raises(ConnectionError):
+        load_prices("NVDA", cache_dir=tmp_path, refresh=True)  # an explicit refresh must not fall back
+    with pytest.raises(ConnectionError):
+        load_prices("AMD", cache_dir=tmp_path)  # no cache to fall back on
+
+
+def test_naive_now_is_new_york_time(prices):
+    today = prices.index[-1]
+    before = data.drop_incomplete_bar(prices, now=today + pd.Timedelta(hours=12))
+    after = data.drop_incomplete_bar(prices, now=today + pd.Timedelta(hours=17))
+    assert before.index[-1] < today and after.index[-1] == today

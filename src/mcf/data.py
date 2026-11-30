@@ -7,7 +7,6 @@ ticker as CSV under ``data/`` so repeated runs do not hit the network.
 
 from __future__ import annotations
 
-import time
 import warnings
 from pathlib import Path
 
@@ -55,6 +54,10 @@ class SuspectedSplitWarning(UserWarning):
     """A one-day move that looks like an unadjusted stock split."""
 
 
+class StaleCacheWarning(UserWarning):
+    """The download failed, so an out-of-date cached series is used."""
+
+
 def _download(ticker: str) -> pd.Series:
     """Download the full adjusted-close history for ``ticker`` from yfinance."""
     import yfinance as yf
@@ -84,18 +87,64 @@ def drop_incomplete_bar(prices: pd.Series, now: pd.Timestamp | None = None) -> p
     During market hours yfinance reports the live price as today's close;
     using or caching it would treat an intraday quote as a closing price.
     """
-    now = pd.Timestamp.now(tz=MARKET_TZ) if now is None else pd.Timestamp(now).tz_convert(MARKET_TZ)
+    now = _market_now(now)
     today = now.tz_localize(None).normalize()
     if now.tz_localize(None) - today < CLOSE_CUTOFF:
         prices = prices[prices.index < today]
     return prices
 
 
+def _market_now(now: pd.Timestamp | None = None) -> pd.Timestamp:
+    """``now`` (default: the current time) in New York time; a naive time is taken as New York."""
+    if now is None:
+        return pd.Timestamp.now(tz=MARKET_TZ)
+    now = pd.Timestamp(now)
+    return now.tz_localize(MARKET_TZ) if now.tzinfo is None else now.tz_convert(MARKET_TZ)
+
+
+def last_close_cutoff(now: pd.Timestamp | None = None) -> pd.Timestamp:
+    """The most recent weekday ``CLOSE_CUTOFF`` (New York) at or before ``now``."""
+    now = _market_now(now)
+    cut = now.normalize() + CLOSE_CUTOFF
+    if cut > now:
+        cut -= pd.Timedelta(days=1)
+    while cut.weekday() >= 5:
+        cut -= pd.Timedelta(days=1)
+    return cut
+
+
+def cache_is_fresh(path: Path, max_age_hours: float, now: pd.Timestamp | None = None) -> bool:
+    """A cache file is fresh if younger than ``max_age_hours`` and written after the last close.
+
+    A file written during a session (when today's bar was dropped as
+    incomplete) goes stale once that session's close is final.
+    """
+    path = Path(path)
+    if not path.exists():
+        return False
+    now = _market_now(now)
+    written = pd.Timestamp(path.stat().st_mtime, unit="s", tz="UTC").tz_convert(MARKET_TZ)
+    return (now - written) < pd.Timedelta(hours=max_age_hours) and written >= last_close_cutoff(now)
+
+
 def _clean(prices: pd.Series, ticker: str) -> pd.Series:
     s = pd.Series(prices, dtype=float).copy()
     s.index = pd.DatetimeIndex(pd.to_datetime(s.index)).tz_localize(None).normalize()
     s = s[~s.index.duplicated(keep="last")].sort_index()
-    s = s[np.isfinite(s) & (s > 0)]
+    good = np.isfinite(s) & (s > 0)
+    if good.any():
+        pos = np.flatnonzero(good.to_numpy())
+        interior = ~good.iloc[pos[0]:pos[-1] + 1]
+        if interior.any():
+            bad = interior.index[interior.to_numpy()]
+            shown = ", ".join(f"{d:%Y-%m-%d}" for d in bad[:5])
+            warnings.warn(
+                f"{ticker}: {len(bad)} bar(s) with a missing or non-positive close dropped ({shown}); "
+                "each joins two trading days into one return",
+                DataGapWarning,
+                stacklevel=3,
+            )
+    s = s[good]
     s.index.name = "Date"
     s.name = ticker
     return s
@@ -120,13 +169,24 @@ def load_prices(
     """
     ticker = ticker.upper()
     path = cache_path(ticker, cache_dir)
-    fresh = path.exists() and (time.time() - path.stat().st_mtime) < max_age_hours * 3600
+    fresh = cache_is_fresh(path, max_age_hours)
+
+    def read_cache() -> pd.Series:
+        return _clean(pd.read_csv(path, index_col=0, parse_dates=True).iloc[:, 0], ticker)
 
     if fresh and not refresh:
-        cached = pd.read_csv(path, index_col=0, parse_dates=True).iloc[:, 0]
-        prices = _clean(cached, ticker)
+        prices = read_cache()
     else:
-        prices = drop_incomplete_bar(_clean(_download(ticker), ticker))
+        try:
+            raw = _download(ticker)
+        except Exception as exc:
+            if refresh or not path.exists():
+                raise
+            warnings.warn(f"{ticker}: download failed ({exc}); using the cached prices in {path}, "
+                          "which may be out of date", StaleCacheWarning, stacklevel=2)
+            prices = read_cache()
+            return prices[prices.index >= pd.Timestamp(start)] if start is not None else prices
+        prices = drop_incomplete_bar(_clean(raw, ticker))
         if prices.empty:
             raise ValueError(f"no usable adjusted-close data for {ticker!r}")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -138,10 +198,14 @@ def load_prices(
 
 
 def history_before(prices: pd.Series, asof: str | pd.Timestamp | None) -> pd.Series:
-    """Prices strictly before ``asof`` (no look-ahead). ``None`` keeps everything."""
+    """Prices dated strictly before the day ``asof`` (no look-ahead). ``None`` keeps everything.
+
+    ``asof`` is a date: a time of day is ignored, so the close of that day is
+    never included, even for an intraday ``asof`` such as "2024-06-03 10:00".
+    """
     if asof is None:
         return prices
-    return prices[prices.index < pd.Timestamp(asof)]
+    return prices[prices.index < pd.Timestamp(asof).normalize()]
 
 
 def find_gaps(prices: pd.Series, max_missing: int = 1) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
