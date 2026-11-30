@@ -38,6 +38,8 @@ cache), `--no-plots`.
 ## Models
 
 - **gbm**: geometric Brownian motion, constant volatility from the fit window.
+- **gbm_t**: GBM with Student-t shocks scaled to the window's sample variance;
+  the degrees of freedom are a profile maximum-likelihood fit (2.05 to 500).
 - **garch**: GARCH(1,1) with Student-t shocks (`--dist normal` for Gaussian,
   `--asymmetric` for GJR, where drops raise volatility more than rallies).
   Volatility starts from its current level and mean-reverts toward the

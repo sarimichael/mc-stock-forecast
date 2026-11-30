@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 import numpy as np
 
 DRIFTS = ("historical", "zero", "risk_free")
-MODELS = ("gbm", "garch", "bootstrap", "block_bootstrap")
+MODELS = ("gbm", "gbm_t", "garch", "bootstrap", "block_bootstrap")
 TRADING_DAYS_PER_YEAR = 252
 
 
@@ -136,6 +136,54 @@ class GBM(Simulator):
     def drift_standard_error(self) -> float:
         """Annualized standard error of the sample mean log return (iid approximation)."""
         return self.sigma_ / np.sqrt(self.n_obs_) * self.periods_per_year
+
+
+class GBMT(GBM):
+    """GBM with Student-t shocks scaled to the sample variance.
+
+    sigma and the drift are exactly as in ``GBM``. The degrees of freedom
+    ``nu_`` are the profile maximum-likelihood estimate for a Student-t
+    whose mean and variance are fixed at the sample mean and variance
+    (searched over [2.05, 500]). Each step's log return is
+    (mu - sigma^2 / 2) + sigma * T, T unit-variance t_nu, built as
+    z * sqrt((nu - 2) / chi2_nu) from the same normals GBM draws. For
+    ``zero`` / ``risk_free`` drift the -sigma^2/2 correction is a close
+    approximation (the t distribution has no exponential moment).
+    """
+
+    NU_BOUNDS = (2.05, 500.0)
+
+    def fit(self, log_returns) -> "GBMT":
+        from scipy.optimize import minimize_scalar
+        from scipy.stats import t as student_t
+
+        super().fit(log_returns)
+        r = np.asarray(log_returns, dtype=float)
+        r = r[np.isfinite(r)]
+        loc, sd = self.mean_log_return_, self.sigma_
+        lo, hi = self.NU_BOUNDS
+
+        def nll(u):
+            nu = 2.0 + np.exp(u)
+            return -student_t.logpdf(r, nu, loc=loc, scale=sd * np.sqrt((nu - 2.0) / nu)).sum()
+
+        res = minimize_scalar(nll, bounds=(np.log(lo - 2.0), np.log(hi - 2.0)), method="bounded",
+                              options={"xatol": 1e-6})
+        self.nu_ = float(2.0 + np.exp(res.x))
+        return self
+
+    def simulate(self, S0: float, horizon: int, n_paths: int, rng: np.random.Generator) -> np.ndarray:
+        if not hasattr(self, "nu_"):
+            raise RuntimeError("GBMT must be fit() before simulate()")
+        _validate_sim_args(S0, horizon, n_paths, rng)
+        n, H = int(n_paths), int(horizon)
+        z = rng.standard_normal((n, H))
+        w = rng.chisquare(self.nu_, (n, H))
+        shocks = z * np.sqrt((self.nu_ - 2.0) / w)
+        out = np.empty((n, H + 1))
+        out[:, 0] = S0
+        out[:, 1:] = S0 * np.exp(np.cumsum(self.log_drift_ + self.sigma_ * shocks, axis=1))
+        return out
 
 
 class GARCH(Simulator):
@@ -396,6 +444,8 @@ def make_simulator(model: str, drift: str = "historical", risk_free_rate: float 
     """
     if model == "gbm":
         return GBM(drift=drift, risk_free_rate=risk_free_rate, **kw)
+    if model == "gbm_t":
+        return GBMT(drift=drift, risk_free_rate=risk_free_rate, **kw)
     if model == "garch":
         return GARCH(drift=drift, risk_free_rate=risk_free_rate, **kw)
     if model == "bootstrap":

@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from mcf import backtest, data, metrics, plots
-from mcf.simulators import DRIFTS, GARCH, MODELS, Bootstrap, make_simulator
+from mcf.simulators import DRIFTS, GARCH, GBMT, MODELS, Bootstrap, make_simulator
 
 DEFAULT_TICKER = "NVDA"
 DEFAULT_HORIZONS = (5, 20, 60)
@@ -95,6 +95,7 @@ def model_label(model: str, args: argparse.Namespace) -> str:
     garch = f"{'GJR-' if args.asymmetric else ''}GARCH(1,1)-{args.dist}"
     labels = {
         "gbm": "GBM",
+        "gbm_t": "GBM-t",
         "garch": garch,
         "bootstrap": "iid bootstrap",
         "block_bootstrap": "stationary block bootstrap",
@@ -123,6 +124,8 @@ def describe_fit(model) -> str:
         return text
     text = (f"vol {model.annual_volatility:.1%}/yr, log drift {model.annual_log_drift:+.1%}/yr "
             f"(arithmetic mu {model.annual_drift:+.1%}/yr)")
+    if isinstance(model, GBMT):
+        text += f", Student-t shocks nu {model.nu_:.1f}"
     if model.drift == "historical":
         text += _drift_caveat(model)
     return text

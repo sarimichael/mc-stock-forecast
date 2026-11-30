@@ -179,3 +179,9 @@ def test_forecast_with_bootstrap(tmp_path, fake_download, capsys, model):
     assert "bootstrap" in out and "p50" in out
     if model == "block_bootstrap":
         assert res["model"].block_size_ == 6 and "mean block 6 days" in out
+
+
+def test_forecast_with_gbm_t(tmp_path, fake_download, capsys):
+    res = run(tmp_path, "--no-plots", "--model", "gbm_t", "--horizon", "5")
+    out = capsys.readouterr().out
+    assert "GBM-t" in out and f"nu {res['model'].nu_:.1f}" in out
