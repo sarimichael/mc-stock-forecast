@@ -383,7 +383,9 @@ class GARCH(Simulator):
         self.std_resid_ = np.asarray(x / np.asarray(res.conditional_volatility), dtype=float)
         last_var = float(res.conditional_volatility[-1]) ** 2 / s2
         last_eps = float(x[-1]) / self._SCALE
-        self.sigma2_next_ = min(self._next_var(last_eps, last_var), self.max_var_)
+        raw_next = self._next_var(last_eps, last_var)
+        self.start_capped_ = bool(raw_next > self.max_var_)
+        self.sigma2_next_ = min(raw_next, self.max_var_)
         if self.drift == "risk_free":
             self.mu_ = self.risk_free_rate / self.periods_per_year
         elif self.drift == "zero":
@@ -443,13 +445,18 @@ class GARCH(Simulator):
         out = np.empty((n, H + 1))
         out[:, 0] = S0
         sigma2 = np.full(n, self.sigma2_next_)
+        hit = np.full(n, self.start_capped_)
         cum = np.zeros(n)
         for t in range(H):
             eps = np.sqrt(sigma2) * z[:, t]
             mean = self.mean_log_return_ if self.mu_ is None else self.mu_ - 0.5 * sigma2
             cum += mean + eps
             out[:, t + 1] = S0 * np.exp(cum)
-            sigma2 = np.minimum(self._next_var(eps, sigma2), self.max_var_)
+            nxt = self._next_var(eps, sigma2)
+            if t < H - 1:  # the variance after the last step is never used
+                hit |= nxt > self.max_var_
+            sigma2 = np.minimum(nxt, self.max_var_)
+        self.cap_path_share_ = float(hit.mean())  # share of paths where the cap bound at least once
         return out
 
 

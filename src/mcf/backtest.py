@@ -83,8 +83,10 @@ def run_backtest(
             model = factory().fit(r)
             rng = np.random.default_rng([int(seed), int(t)])
             flags = {"stationary": getattr(model, "stationary_", None),
-                     "converged": getattr(model, "converged_", None)}
+                     "converged": getattr(model, "converged_", None),
+                     "capped": getattr(model, "capped_", None)}
             paths = model.simulate(S0, H, n_paths, rng)
+            flags["cap_path_share"] = getattr(model, "cap_path_share_", None)
             for h in h_avail:
                 sim = paths[:, h]
                 realized = values[t + h]
@@ -194,3 +196,103 @@ def compare_crps(records: pd.DataFrame, step: int, baseline: str) -> pd.DataFram
             out.append({"model": m, "baseline": baseline, "horizon": h, "n": n, "hac_lag": lag,
                         "diff_pct": float(100 * d.mean() / wide[baseline].mean()), "p_value": float(p)})
     return pd.DataFrame(out, columns=["model", "baseline", "horizon", "n", "hac_lag", "diff_pct", "p_value"])
+
+
+# --- conditional and sensitivity analyses --------------------------------------
+
+LOW_N_INDEP = 150  # results on fewer non-overlapping origins are flagged in reports
+
+
+def flag_event_windows(records: pd.DataFrame, trading_days: pd.DatetimeIndex, event_days: pd.DatetimeIndex,
+                       covered: tuple[pd.Timestamp, pd.Timestamp] | None = None, col: str = "earnings") -> pd.DataFrame:
+    """Add ``col``: whether an event day falls in the forecast window (origin, origin + h].
+
+    ``trading_days`` is the price index the backtest ran on (``origin_idx``
+    indexes it). Windows not inside ``covered`` = (first, last) date with
+    known events (default: first to last event day) get NaN, because
+    whether they contain an event is unknown.
+    """
+    days = pd.DatetimeIndex(trading_days)
+    ev = np.sort(days.searchsorted(pd.DatetimeIndex(event_days)))
+    ev = ev[ev < len(days)]
+    o = records["origin_idx"].to_numpy()
+    end = o + records["horizon"].to_numpy()
+    has = np.searchsorted(ev, end, side="right") - np.searchsorted(ev, o, side="right") > 0
+    out = records.copy()
+    flag = pd.Series(has, index=records.index, dtype=object)
+    if covered is None and len(event_days):
+        covered = (pd.DatetimeIndex(event_days).min(), pd.DatetimeIndex(event_days).max())
+    if covered is not None:
+        lo, hi = days.searchsorted(pd.Timestamp(covered[0])), days.searchsorted(pd.Timestamp(covered[1]), side="right") - 1
+        flag[(o < lo) | (end > hi)] = None
+    out[col] = flag
+    return out
+
+
+def split_summary(records: pd.DataFrame, step: int, col: str = "earnings") -> pd.DataFrame:
+    """cov90, VaR exceedance rate and CRPS per model, horizon and value of the boolean ``col``.
+
+    Rows with ``col`` missing are dropped. ``n_indep`` counts the
+    non-overlapping origins (as in ``summarize``) that fall in each group.
+    """
+    rec = records[records[col].notna()].copy()
+    rec[col] = rec[col].astype(bool)
+    indep = independent_subsample(rec, step)
+    out = []
+    for (model, h, flag), g in rec.groupby(["model", "horizon", col], sort=True):
+        gi = indep[(indep["model"] == model) & (indep["horizon"] == h) & (indep[col] == flag)]
+        out.append({
+            "model": model, "horizon": h, col: bool(flag), "n": len(g), "n_indep": len(gi),
+            "cov90": float(((g["realized"] >= g["p5"]) & (g["realized"] <= g["p95"])).mean()),
+            "var_rate": float(g["var_exceeded"].mean()),
+            "crps": float(g["crps_rel"].mean()),
+            "low_n": len(gi) < LOW_N_INDEP,
+        })
+    return pd.DataFrame(out)
+
+
+def window_sensitivity(records_by_window: Mapping[int, pd.DataFrame], step: int) -> pd.DataFrame:
+    """``summarize`` for each fit window, on the origins common to every window.
+
+    Longer windows need more history, so their first origin is later; the
+    comparison is restricted to the shared origins to be like for like.
+    """
+    common = None
+    for rec in records_by_window.values():
+        o = set(rec["origin_idx"].unique())
+        common = o if common is None else common & o
+    parts = []
+    for w, rec in records_by_window.items():
+        sub = rec[rec["origin_idx"].isin(common)]
+        if len(sub) == 0:
+            continue
+        s = summarize(sub, step)
+        s.insert(0, "window", w)
+        parts.append(s)
+    out = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+    if len(out):
+        out["low_n"] = out["n_indep"] < LOW_N_INDEP
+    return out
+
+
+def cap_summary(records: pd.DataFrame) -> pd.DataFrame:
+    """How often the GARCH volatility cap binds, per model (GARCH-family rows only).
+
+    Per forecast origin (one fit each): ``capped_fits`` is the share of
+    fits where the cap is active (non-stationary), ``paths_hit`` the mean
+    share of simulated paths on which it bound at least once, and
+    ``origins_gt1pct`` the share of origins where it bound on more than 1%
+    of paths.
+    """
+    if "capped" not in records:
+        return pd.DataFrame()
+    rec = records[records["capped"].notna()]
+    out = []
+    for model, g in rec.groupby("model", sort=True):
+        per_origin = g.drop_duplicates("origin_idx")
+        share = per_origin["cap_path_share"].astype(float)
+        out.append({"model": model, "origins": len(per_origin),
+                    "capped_fits": float(per_origin["capped"].astype(bool).mean()),
+                    "paths_hit": float(share.mean()),
+                    "origins_gt1pct": float((share > 0.01).mean())})
+    return pd.DataFrame(out)

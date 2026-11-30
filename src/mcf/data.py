@@ -359,3 +359,75 @@ def log_returns(
             stacklevel=2,
         )
     return r
+
+
+# --- earnings dates -----------------------------------------------------------
+
+EARNINGS_SUBDIR = "earnings"
+
+
+def earnings_path(ticker: str, cache_dir: str | Path = DEFAULT_CACHE_DIR) -> Path:
+    return Path(cache_dir) / EARNINGS_SUBDIR / f"{ticker.upper()}.csv"
+
+
+def _download_earnings(ticker: str) -> pd.DataFrame:
+    """Announcement timestamps from yfinance (New York time), as columns date, time."""
+    import yfinance as yf
+
+    e = yf.Ticker(ticker).get_earnings_dates(limit=100)  # Yahoo's maximum
+    if e is None or len(e) == 0:
+        raise ValueError(f"yfinance returned no earnings dates for {ticker!r}")
+    idx = pd.DatetimeIndex(e.index)
+    idx = idx.tz_convert(MARKET_TZ).tz_localize(None) if idx.tz is not None else idx
+    return pd.DataFrame({"date": idx.strftime("%Y-%m-%d"), "time": idx.strftime("%H:%M")})
+
+
+def _parse_earnings(df: pd.DataFrame) -> pd.Series:
+    """Announcement timestamps (naive New York time); a missing time becomes NaT-free 23:59."""
+    dates = pd.to_datetime(df["date"])
+    times = df["time"] if "time" in df else pd.Series("", index=df.index)
+    times = times.fillna("").astype(str).str.strip().replace("", "23:59")
+    ts = pd.to_datetime(dates.dt.strftime("%Y-%m-%d") + " " + times)
+    return pd.Series(sorted(set(ts)), name="announcement", dtype="datetime64[ns]")
+
+
+def load_earnings_dates(ticker: str, cache_dir: str | Path = DEFAULT_CACHE_DIR, refresh: bool = False) -> pd.Series:
+    """Earnings announcement timestamps for ``ticker`` (naive New York time), sorted.
+
+    ``data/earnings/TICKER.csv`` (columns ``date`` YYYY-MM-DD and ``time``
+    HH:MM New York, time optional) is the editable source: when it exists
+    it is used as is. Otherwise, or with ``refresh``, dates are downloaded
+    from yfinance and written there. A missing time is treated as after the
+    close.
+    """
+    path = earnings_path(ticker, cache_dir)
+    if path.exists() and not refresh:
+        return _parse_earnings(pd.read_csv(path, dtype=str))
+    try:
+        df = _download_earnings(ticker)
+    except Exception as exc:
+        if path.exists():
+            warnings.warn(f"{ticker}: earnings download failed ({exc}); using {path}", StaleCacheWarning,
+                          stacklevel=2)
+            return _parse_earnings(pd.read_csv(path, dtype=str))
+        raise ValueError(f"{ticker}: no earnings dates (download failed: {exc}); "
+                         f"create {path} with columns date,time") from exc
+    df = df.drop_duplicates().sort_values(["date", "time"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(path, index=False)
+    return _parse_earnings(df)
+
+
+def earnings_reaction_days(announcements: pd.Series, trading_days: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """First trading day on which each announcement can move the close.
+
+    Before 16:00 New York it is that day (or the next trading day if the
+    market is closed); at or after 16:00 it is the next trading day.
+    """
+    days = pd.DatetimeIndex(trading_days)
+    ann = pd.DatetimeIndex(announcements)
+    day = ann.normalize()
+    after_close = (ann - day) >= pd.Timedelta(hours=16)
+    pos = np.where(after_close, days.searchsorted(day, side="right"), days.searchsorted(day, side="left"))
+    pos = pos[pos < len(days)]
+    return pd.DatetimeIndex(sorted(set(days[pos])))

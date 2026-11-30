@@ -11,8 +11,9 @@ venv/
 .coverage
 htmlcov/
 
-# Project data and results
-data/
+# Project data and results (downloads cached in data/; curated earnings dates are kept)
+data/*
+!data/earnings/
 outputs/
 
 # Editors / OS
