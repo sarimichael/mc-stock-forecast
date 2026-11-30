@@ -10,7 +10,8 @@ import numpy as np
 import pandas as pd
 
 from mcf import backtest, data, metrics, plots
-from mcf.simulators import DRIFTS, FHS, GARCH, GBMT, MODELS, Bootstrap, GARCHEarn, MertonJump, make_simulator
+from mcf.simulators import (ALL_MODELS, DRIFTS, FHS, GARCH, GBMT, MODELS, Bootstrap, GARCHEarn,
+                            GARCHParamUncertainty, GARCHVolOfVol, MertonJump, make_simulator)
 
 DEFAULT_TICKER = "NVDA"
 DEFAULT_HORIZONS = (5, 20, 60)
@@ -26,7 +27,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="trading days ahead; one or more (default 5 20 60)")
     f.add_argument("--paths", type=int, default=10_000, help="number of simulated paths")
     f.add_argument("--strike", type=float, default=None, help="strike K for P(S_T > K); default S0")
-    f.add_argument("--model", choices=MODELS, default="garch", help="simulator (default garch)")
+    f.add_argument("--model", choices=ALL_MODELS, default="garch", help="simulator (default garch)")
     f.add_argument("--drift", choices=DRIFTS, default="zero", help="drift (default zero)")
     f.add_argument("--risk-free", type=float, default=0.04,
                    help="annual continuously compounded rate for --drift risk_free (default 0.04)")
@@ -47,7 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--ticker", default=DEFAULT_TICKER)
     b.add_argument("--horizon", type=int, nargs="+", default=list(DEFAULT_HORIZONS),
                    help="trading days ahead; one or more (default 5 20 60)")
-    b.add_argument("--model", choices=MODELS, nargs="+", default=["gbm", "garch"],
+    b.add_argument("--model", choices=ALL_MODELS, nargs="+", default=["gbm", "garch"],
                    help="simulators to compare (default: gbm garch)")
     b.add_argument("--drift", choices=DRIFTS, nargs="+", default=["zero"],
                    help="drift variants to compare (default: zero)")
@@ -69,7 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("--tickers", nargs="+", default=["NVDA", "AMD", "SMH"])
     st.add_argument("--earnings-tickers", nargs="*", default=["NVDA", "AMD"],
                     help="tickers to split by earnings windows (default NVDA AMD)")
-    st.add_argument("--model", choices=MODELS, nargs="+", default=list(MODELS))
+    st.add_argument("--model", choices=ALL_MODELS, nargs="+", default=list(MODELS))
     st.add_argument("--drift", choices=DRIFTS, nargs="+", default=["historical", "zero"])
     st.add_argument("--risk-free", type=float, default=0.04)
     st.add_argument("--windows", type=int, nargs="+", default=[500, 1000, 2000],
@@ -140,9 +141,11 @@ def _add_garch_options(p: argparse.ArgumentParser) -> None:
                    help="GJR-GARCH: negative shocks raise volatility more than positive ones")
     g.add_argument("--block-size", type=float, default=None,
                    help="block_bootstrap mean block length in days (default: round(window^(1/3)))")
+    g.add_argument("--vov", type=float, default=None,
+                   help="garch_vov: sd of the log long-run variance level across paths (default: the model's)")
 
 
-GARCH_FAMILY = ("garch", "garch_earn", "fhs")
+GARCH_FAMILY = ("garch", "garch_earn", "fhs", "garch_pu", "garch_vov")
 
 
 def earnings_context(ticker: str, prices, cache_dir) -> dict:
@@ -163,6 +166,8 @@ def model_kwargs(model: str, args: argparse.Namespace, context: dict | None = No
     """Constructor options from the command line (and earnings context) that apply to ``model``."""
     if model == "garch_earn":
         return {"dist": args.dist, "asymmetric": args.asymmetric, **(context or {})}
+    if model == "garch_vov" and getattr(args, "vov", None) is not None:
+        return {"dist": args.dist, "asymmetric": args.asymmetric, "vov": args.vov}
     if model in GARCH_FAMILY:
         return {"dist": args.dist, "asymmetric": args.asymmetric}
     if model == "block_bootstrap" and getattr(args, "block_size", None) is not None:
@@ -186,6 +191,8 @@ def model_label(model: str, args: argparse.Namespace) -> str:
         "fhs": f"FHS ({garch} volatility, bootstrapped residuals)",
         "bootstrap": "iid bootstrap",
         "block_bootstrap": "stationary block bootstrap",
+        "garch_pu": f"{garch} with parameter uncertainty (block-bootstrap refits)",
+        "garch_vov": f"{garch} with an uncertain long-run vol level",
     }
     return labels[model]
 
@@ -202,6 +209,11 @@ def describe_fit(model) -> str:
                      "fit window)")
         if isinstance(model, FHS):
             text += f"\n     shocks resampled from {model.residuals_.size} standardized residuals"
+        if isinstance(model, GARCHParamUncertainty):
+            text += (f"\n     parameters re-estimated on {model.n_batches} block-bootstrap resamples "
+                     f"(mean block {model.block_size_:g} days), one per batch of paths")
+        if isinstance(model, GARCHVolOfVol):
+            text += f"\n     long-run variance level varies across paths: sd of its log {model.vov:g}"
         if model.drift == "historical":
             text += (f"\n     log drift {model.mean_log_return_ * model.periods_per_year:+.1%}/yr"
                      f"{_drift_caveat(model)}")

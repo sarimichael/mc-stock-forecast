@@ -19,6 +19,9 @@ import pandas as pd
 
 DRIFTS = ("historical", "zero", "risk_free")
 MODELS = ("gbm", "gbm_t", "jump", "garch", "garch_earn", "fhs", "bootstrap", "block_bootstrap")
+# Later variants: selectable by name, but not part of the study's default model list (which stays frozen).
+VARIANTS = ("garch_pu", "garch_vov")
+ALL_MODELS = MODELS + VARIANTS
 TRADING_DAYS_PER_YEAR = 252
 
 
@@ -447,11 +450,22 @@ class GARCH(Simulator):
         n, H = int(n_paths), int(horizon)
         z = self._shocks(rng, n, H)
         jumps = self._jumps(rng, n, H)  # drawn after z, so the shared shocks stay aligned with GARCH
+        out, hit = self._run(S0, z, jumps)
+        self.cap_path_share_ = float(hit.mean())  # share of paths where the cap bound at least once
+        return out
+
+    def _run(self, S0: float, z: np.ndarray, jumps=None, omega=None):
+        """Price paths from unit-variance shocks ``z`` (n, H); returns (paths, cap-hit flag per path).
+
+        ``omega`` may be a per-path array (``garch_vov``); default the fitted omega.
+        """
+        n, H = z.shape
         out = np.empty((n, H + 1))
         out[:, 0] = S0
         sigma2 = np.full(n, self.sigma2_next_)
         hit = np.zeros(n, dtype=bool)
         cum = np.zeros(n)
+        omega = self.omega_ if omega is None else omega
         for t in range(H):
             eps = np.sqrt(sigma2) * z[:, t]
             mean = self.mean_log_return_ if self.mu_ is None else self.mu_ - 0.5 * sigma2
@@ -459,12 +473,24 @@ class GARCH(Simulator):
             if jumps is not None:
                 cum += jumps[:, t]
             out[:, t + 1] = S0 * np.exp(cum)
-            nxt = self._next_var(eps, sigma2)
+            nxt = omega + (self.alpha_ + self.gamma_ * (eps < 0)) * eps**2 + self.beta_ * sigma2
             if t < H - 1:  # the variance after the last step is never used
                 hit |= nxt > self.max_var_
             sigma2 = np.minimum(nxt, self.max_var_)
-        self.cap_path_share_ = float(hit.mean())  # share of paths where the cap bound at least once
-        return out
+        return out, hit
+
+    def filtered_next_variance(self, log_returns) -> float:
+        """sigma^2 for the day after ``log_returns`` under this model's parameters.
+
+        Runs the variance recursion over the demeaned returns, started at
+        their sample variance. Used to put re-estimated parameters on the
+        actual window's current volatility state.
+        """
+        x = np.asarray(log_returns, dtype=float) - self.mean_log_return_
+        s2 = float(np.var(x))
+        for e in x:
+            s2 = self._next_var(e, s2)
+        return float(s2)
 
 
 class GARCHEarn(GARCH):
@@ -564,6 +590,116 @@ class FHS(GARCH):
     def _shocks(self, rng, n, H):
         """Resampled standardized residuals, driven by the shared normals (common random numbers)."""
         return _empirical_draws(self.sorted_residuals_, rng.standard_normal((n, H)))
+
+
+def stationary_bootstrap_indices(rng: np.random.Generator, n: int, mean_block: float) -> np.ndarray:
+    """Politis-Romano stationary bootstrap: n indices into 0..n-1, blocks of geometric length (circular)."""
+    starts = rng.random(n) < 1.0 / mean_block
+    starts[0] = True
+    new_pos = rng.integers(0, n, n)
+    idx = np.empty(n, dtype=np.int64)
+    pos = 0
+    for i in range(n):
+        pos = new_pos[i] if starts[i] else (pos + 1) % n
+        idx[i] = pos
+    return idx
+
+
+class GARCHParamUncertainty(GARCH):
+    """GARCH(1,1)-t with parameter uncertainty (``garch_pu``).
+
+    The paths are split into ``n_batches`` batches. For each batch the
+    GARCH parameters are re-estimated on a stationary block-bootstrap
+    resample of the fit window (mean block length round(n^(1/3))), then put
+    on the actual window's current state by running the variance recursion
+    over the real returns (``filtered_next_variance``). The batch is then
+    simulated exactly as ``GARCH``. The spread of the parameter estimates
+    therefore widens the forecast. The resamples and refits happen in
+    ``simulate`` and draw only from its ``rng`` (after the shared normal
+    shocks, so common random numbers with ``garch`` are kept for the
+    normals). The drift, cap rule and shock family are those of ``GARCH``.
+    """
+
+    def __init__(self, *args, n_batches: int = 10, block_size: float | None = None, **kw):
+        super().__init__(*args, **kw)
+        if n_batches < 1:
+            raise ValueError("n_batches must be >= 1")
+        self.n_batches = int(n_batches)
+        self.block_size = block_size
+
+    def fit(self, log_returns) -> "GARCHParamUncertainty":
+        super().fit(log_returns)
+        r = np.asarray(log_returns, dtype=float)
+        self.window_ = r[np.isfinite(r)]
+        self.block_size_ = float(self.block_size or max(1, round(self.window_.size ** (1 / 3))))
+        return self
+
+    def _refit(self, rng) -> GARCH:
+        idx = stationary_bootstrap_indices(rng, self.window_.size, self.block_size_)
+        m = GARCH(drift=self.drift, risk_free_rate=self.risk_free_rate, dist=self.dist,
+                  asymmetric=self.asymmetric, max_vol_multiple=self.max_vol_multiple,
+                  periods_per_year=self.periods_per_year)
+        try:
+            m.fit(self.window_[idx])
+        except Exception:  # a degenerate resample: fall back to the point estimate
+            return self
+        m.mean_log_return_, m.mu_ = self.mean_log_return_, self.mu_  # drift from the real window
+        m.sample_sigma_ = self.sample_sigma_
+        m.sigma2_next_ = m.filtered_next_variance(self.window_)
+        m.max_var_ = m.max_vol_multiple**2 * max(m.sample_sigma_**2, m.sigma2_next_)
+        return m
+
+    def simulate(self, S0: float, horizon: int, n_paths: int, rng: np.random.Generator) -> np.ndarray:
+        if not hasattr(self, "window_"):
+            raise RuntimeError("garch_pu must be fit() before simulate()")
+        _validate_sim_args(S0, horizon, n_paths, rng)
+        n, H = int(n_paths), int(horizon)
+        z = rng.standard_normal((n, H))  # the same normals garch / gbm use
+        out = np.empty((n, H + 1))
+        hit = np.zeros(n, dtype=bool)
+        self.batch_models_ = []
+        for rows in np.array_split(np.arange(n), min(self.n_batches, n)):
+            m = self._refit(rng)
+            self.batch_models_.append(m)
+            zb = z[rows]
+            if m.dist == "t":
+                zb = zb * np.sqrt((m.nu_ - 2.0) / rng.chisquare(m.nu_, zb.shape))
+            out[rows], hit[rows] = m._run(S0, zb)
+        self.cap_path_share_ = float(hit.mean())
+        return out
+
+
+class GARCHVolOfVol(GARCH):
+    """GARCH(1,1)-t with an uncertain long-run volatility level (``garch_vov``).
+
+    Each path gets its own omega_k = omega * exp(vov * xi_k - vov^2 / 2),
+    xi_k ~ N(0, 1), so E[omega_k] = omega. Every path starts from the same
+    current conditional variance (today's volatility is known) but mean-
+    reverts to its own long-run level. This widens the distribution of
+    future realized variance, mostly at long horizons: with persistence p,
+    the weight of the long-run level in the h-day variance is about
+    1 - (1 - p^h) / (h (1 - p)). ``vov`` was chosen on NVDA, AMD and SMH
+    only (RESULTS.md, Stage 3). Everything else is ``GARCH``; xi is drawn
+    after the shared shocks, so common random numbers with ``garch`` are kept.
+    """
+
+    def __init__(self, *args, vov: float = 0.5, **kw):
+        super().__init__(*args, **kw)
+        if not vov >= 0:
+            raise ValueError("vov must be >= 0")
+        self.vov = float(vov)
+
+    def simulate(self, S0: float, horizon: int, n_paths: int, rng: np.random.Generator) -> np.ndarray:
+        if not hasattr(self, "sigma2_next_"):
+            raise RuntimeError("garch_vov must be fit() before simulate()")
+        _validate_sim_args(S0, horizon, n_paths, rng)
+        n, H = int(n_paths), int(horizon)
+        z = self._shocks(rng, n, H)
+        xi = rng.standard_normal(n)
+        omega = self.omega_ * np.exp(self.vov * xi - 0.5 * self.vov**2)
+        out, hit = self._run(S0, z, omega=omega)
+        self.cap_path_share_ = float(hit.mean())
+        return out
 
 
 class Bootstrap(Simulator):
@@ -675,4 +811,8 @@ def make_simulator(model: str, drift: str = "historical", risk_free_rate: float 
         return Bootstrap(drift=drift, risk_free_rate=risk_free_rate, block=False, **kw)
     if model == "block_bootstrap":
         return Bootstrap(drift=drift, risk_free_rate=risk_free_rate, block=True, **kw)
-    raise ValueError(f"model must be one of {MODELS}, got {model!r}")
+    if model == "garch_pu":
+        return GARCHParamUncertainty(drift=drift, risk_free_rate=risk_free_rate, **kw)
+    if model == "garch_vov":
+        return GARCHVolOfVol(drift=drift, risk_free_rate=risk_free_rate, **kw)
+    raise ValueError(f"model must be one of {ALL_MODELS}, got {model!r}")

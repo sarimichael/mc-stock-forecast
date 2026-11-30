@@ -278,6 +278,181 @@ independent at each ticker's own rate (Σ (n_ind − 1) · rate²):
    non-overlapping origins, against 5%. That matches the holdout finding that 60-day bands are not
    too narrow outside NVDA, AMD and SMH.
 
+## 60-day bands (Stage 3)
+
+The main study found every model's 60-day bands too narrow on NVDA, AMD and SMH (GARCH-t,
+zero drift: cov90 0.857). The holdout (Stage 1) did *not* show it (0.912). Everything in this
+section up to "Holdout check" was developed on NVDA, AMD and SMH only.
+
+### Diagnosis (NVDA, AMD, SMH; GARCH-t and GBM, zero drift; non-overlapping 60-day origins)
+
+Each origin was re-simulated with the backtest's own seeds, and the realized 60-day log return
+and realized variance (sum of squared daily log returns) were compared with the model's
+simulated distribution of both.
+
+| check | NVDA (n=108) | AMD (n=187) | SMH (n=102) | reading |
+|---|---:|---:|---:|---|
+| outcomes above the 95th percentile (target 0.05) | 0.120 | 0.086 | 0.029 | misses are mostly on the upside |
+| outcomes below the 5th percentile (target 0.05) | 0.065 | 0.048 | 0.010 | |
+| mean standardized error (log return − median) / sd | +0.43 | +0.19 | +0.31 | the outcome sits 0.2–0.4 sd above the median |
+| sd of standardized error | 1.21 | 1.11 | 0.86 | the width is right on average (SMH too wide) |
+| mean log(realized variance / predicted) | −0.14 | −0.12 | −0.09 | GARCH over-predicts the variance *level* slightly |
+| sd of log(realized / predicted variance): realized vs model | 0.64 vs 0.48 | 0.56 vs 0.44 | 0.60 vs 0.43 | **future variance is more uncertain than GARCH thinks** |
+| realized variance outside the model's own 5–95% range (target 0.10) | 0.24 | 0.22 | 0.28 | |
+| kurtosis of return / √(realized variance) | −0.49 | −0.33 | −0.16 | no fat tails once volatility is known |
+| GARCH refit on 10 block-bootstrap resamples: sd of mixture / sd of point fit | 1.085 | 1.035 | 1.090 | parameter uncertainty adds 3–9% to the sd |
+
+What I find:
+1. **The biggest part is direction, not width.** On NVDA and AMD the outcomes beat the zero-drift
+   median by 0.2–0.4 sd on average, and upside misses are about twice the downside ones. These
+   three tickers rose enormously over the sample. Fixing that would need a drift forecast, which
+   the project has already rejected as noise (and would be tuning to hindsight). So it is left alone.
+2. **Vol-of-vol is the width problem.** GARCH's future variance is too predictable: realized
+   60-day variance falls outside the model's 90% range 22–28% of the time. A GARCH(1,1)'s
+   long-run level is a single number estimated from 500 days, and regimes shift more than that.
+3. **Tails are not the problem.** Returns divided by their realized volatility are thinner-tailed
+   than normal. The fat 60-day tails come from mixing over volatility levels, which point 2 covers.
+4. **Parameter uncertainty is real but small:** +3.5% to +9% on the 60-day sd.
+
+### Candidates (new models; existing models unchanged)
+
+- **(a) `garch_pu` — parameter uncertainty.** The paths are split into 10 batches. Each batch
+  re-estimates GARCH on a stationary block-bootstrap resample of the fit window (mean block 8
+  days), puts the refit on the real window's current volatility, and simulates. This was the
+  suggested fix. The diagnosis says it can only add a few percent of width.
+- **(b) `garch_vov` — uncertain long-run volatility (diagnosis 2).** Each path gets its own long-run
+  level, ω_k = ω · exp(vov·ξ − vov²/2) with ξ ~ N(0,1), so the mean ω is unchanged. Today's
+  volatility is known, so day 1 is untouched, and the effect grows with the horizon. vov is the
+  only setting, and two values were tried on the development tickers: 0.5 and 1.0. The diagnosis's
+  variance gap (√(0.6² − 0.45²) ≈ 0.4 in log variance, with the long-run level weighing about 0.4
+  at 60 days) points to about 1.0.
+
+### Rules fixed before the holdout check
+
+- **Choice (development tickers only):** the candidate with the lowest ticker-averaged mean 60-day
+  CRPS against garch-zero, provided it is not significantly worse (DM p < 0.05) at 5 or 20 days
+  on any development ticker. Exactly one candidate goes to the holdout, once.
+- **Default change (holdout):** `forecast`'s default (garch, zero drift) changes only if, on the 8
+  holdout tickers, the chosen variant's mean 60-day CRPS against garch-zero is negative, it is
+  significantly better (DM p < 0.05) on at least 5 of 8 tickers, and it is significantly worse
+  at 5 or 20 days on none. Otherwise it stays an optional model.
+
+### Development results (NVDA, AMD, SMH; zero drift, window 500, shared draws)
+
+**h = 5 days: CRPS vs garch-zero**
+
+| model | NVDA | AMD | SMH | mean | better / worse (p<0.05) |
+|---|---:|---:|---:|---:|---|
+| garch_pu-zero | +0.23% (p=0.231) | +0.18% (p=0.209) | +0.45% (p=0.069) | +0.28% | 0 / 0 of 3 |
+| garch_vov0.5-zero | +0.01% (p=0.040) | +0.00% (p=0.781) | +0.01% (p=0.024) | +0.01% | 0 / 2 of 3 |
+| garch_vov1.0-zero | +0.05% (p=0.012) | +0.05% (p=0.185) | +0.02% (p=0.013) | +0.04% | 0 / 2 of 3 |
+
+**h = 20 days: CRPS vs garch-zero**
+
+| model | NVDA | AMD | SMH | mean | better / worse (p<0.05) |
+|---|---:|---:|---:|---:|---|
+| garch_pu-zero | -0.19% (p=0.602) | +0.11% (p=0.597) | +0.45% (p=0.228) | +0.12% | 0 / 0 of 3 |
+| garch_vov0.5-zero | +0.03% (p=0.124) | +0.03% (p=0.385) | +0.01% (p=0.535) | +0.02% | 0 / 0 of 3 |
+| garch_vov1.0-zero | +0.13% (p=0.052) | +0.25% (p=0.029) | +0.05% (p=0.455) | +0.14% | 0 / 1 of 3 |
+
+**h = 60 days: CRPS vs garch-zero**
+
+| model | NVDA | AMD | SMH | mean | better / worse (p<0.05) |
+|---|---:|---:|---:|---:|---|
+| garch_pu-zero | -0.45% (p=0.499) | +0.25% (p=0.289) | +0.52% (p=0.392) | +0.10% | 0 / 0 of 3 |
+| garch_vov0.5-zero | +0.02% (p=0.757) | +0.05% (p=0.424) | -0.02% (p=0.730) | +0.02% | 0 / 0 of 3 |
+| garch_vov1.0-zero | +0.16% (p=0.432) | +0.43% (p=0.081) | +0.02% (p=0.896) | +0.21% | 0 / 0 of 3 |
+
+**Calibration (mean over tickers)**
+
+| model | h | cov50 | cov90 | VaR95 | pit_sd | Kupiec rejects | Christoffersen cc rejects |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| garch-zero | 5 | 0.488 | 0.894 | 0.050 | 0.290 | 0 of 3 | 0 of 3 |
+| garch_pu-zero | 5 | 0.501 | 0.905 | 0.045 | 0.286 | 0 of 3 | 1 of 3 |
+| garch_vov0.5-zero | 5 | 0.486 | 0.894 | 0.050 | 0.290 | 0 of 3 | 0 of 3 |
+| garch_vov1.0-zero | 5 | 0.481 | 0.892 | 0.051 | 0.292 | 0 of 3 | 0 of 3 |
+| garch-zero | 20 | 0.479 | 0.882 | 0.045 | 0.289 | 0 of 3 | 0 of 3 |
+| garch_pu-zero | 20 | 0.494 | 0.895 | 0.043 | 0.283 | 0 of 3 | 0 of 3 |
+| garch_vov0.5-zero | 20 | 0.472 | 0.882 | 0.045 | 0.291 | 0 of 3 | 0 of 3 |
+| garch_vov1.0-zero | 20 | 0.459 | 0.877 | 0.047 | 0.295 | 0 of 3 | 0 of 3 |
+| garch-zero | 60 | 0.434 | 0.857 | 0.045 | 0.291 | 1 of 3 | 0 of 3 |
+| garch_pu-zero | 60 | 0.458 | 0.878 | 0.040 | 0.283 | 1 of 3 | 0 of 3 |
+| garch_vov0.5-zero | 60 | 0.424 | 0.856 | 0.045 | 0.293 | 1 of 3 | 0 of 3 |
+| garch_vov1.0-zero | 60 | 0.396 | 0.846 | 0.045 | 0.301 | 1 of 3 | 0 of 3 |
+
+**60-day misses (all origins): share above p95 / below p5**
+
+- garch-zero: NVDA 0.129/0.049; AMD 0.111/0.059; SMH 0.052/0.028
+- garch_pu-zero: NVDA 0.109/0.034; AMD 0.104/0.059; SMH 0.034/0.027
+- garch_vov0.5-zero: NVDA 0.132/0.047; AMD 0.114/0.058; SMH 0.052/0.029
+- garch_vov1.0-zero: NVDA 0.143/0.047; AMD 0.128/0.059; SMH 0.057/0.029
+
+**Choice: `garch_pu`.** By the rule above:
+- **vov = 0.5 is out.** It is significantly worse at 5 days on NVDA and SMH. The differences are
+  only +0.01%, but common random numbers make them detectable.
+- **vov = 1.0 is out.** It is significantly worse at 5 days on NVDA and SMH, and at 20 days on AMD.
+- **garch_pu is the only eligible candidate.** It was chosen by elimination, not because it won.
+  Its mean 60-day CRPS is +0.10% (not significant on any ticker). What it improves is calibration:
+  60-day cov90 0.857 → 0.878, cov50 0.434 → 0.458, VaR breaches 4.5% → 4.0%, and fewer upside
+  misses (NVDA 12.9% → 10.9% above the 95th percentile).
+
+**Why `garch_vov` made things worse.** A mean-preserving lognormal spread of the long-run level
+lowers the *typical* path's level (the median ω is exp(−vov²/2) = 0.61 × ω at vov = 1.0) and
+lengthens the far tail. So the 90% band gets *narrower* (cov90 0.857 → 0.846) while more mass sits
+beyond it. Centring it higher instead would contradict diagnosis row 5 (GARCH already
+over-predicts the variance level), so it was not pursued.
+
+### Holdout check (run once: `garch_pu` on the 8 holdout tickers)
+
+The same settings as Stage 1. The garch-zero baseline reproduces the Stage 1 run exactly.
+
+**h = 5 days: CRPS vs garch-zero**
+
+| model | INTC | QCOM | MU | TXN | JPM | KO | XOM | SPY | mean | better / worse (p<0.05) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| garch_pu-zero | +0.21% (p=0.266) | +0.30% (p=0.152) | +0.65% (p=0.006) | +0.27% (p=0.160) | +1.13% (p<0.001) | +0.41% (p=0.154) | +0.11% (p=0.728) | +0.77% (p=0.003) | +0.48% | 0 / 3 of 8 |
+
+**h = 20 days: CRPS vs garch-zero**
+
+| model | INTC | QCOM | MU | TXN | JPM | KO | XOM | SPY | mean | better / worse (p<0.05) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| garch_pu-zero | +0.04% (p=0.897) | +0.25% (p=0.462) | +0.78% (p=0.059) | +0.51% (p=0.100) | +1.67% (p=0.002) | +0.09% (p=0.840) | +0.34% (p=0.401) | +1.12% (p=0.006) | +0.60% | 0 / 2 of 8 |
+
+**h = 60 days: CRPS vs garch-zero**
+
+| model | INTC | QCOM | MU | TXN | JPM | KO | XOM | SPY | mean | better / worse (p<0.05) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| garch_pu-zero | -0.20% (p=0.685) | +0.26% (p=0.592) | +0.38% (p=0.581) | +0.72% (p=0.148) | +2.79% (p=0.023) | +0.71% (p=0.306) | +0.68% (p=0.185) | +1.34% (p=0.028) | +0.84% | 0 / 2 of 8 |
+
+**Calibration (mean over tickers)**
+
+| model | h | cov50 | cov90 | VaR95 | pit_sd | Kupiec rejects | Christoffersen cc rejects |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| garch-zero | 5 | 0.505 | 0.900 | 0.049 | 0.286 | 0 of 8 | 1 of 8 |
+| garch_pu-zero | 5 | 0.521 | 0.910 | 0.045 | 0.281 | 1 of 8 | 1 of 8 |
+| garch-zero | 20 | 0.496 | 0.911 | 0.042 | 0.281 | 0 of 8 | 0 of 8 |
+| garch_pu-zero | 20 | 0.524 | 0.923 | 0.037 | 0.273 | 1 of 8 | 0 of 8 |
+| garch-zero | 60 | 0.489 | 0.912 | 0.032 | 0.274 | 0 of 8 | 0 of 8 |
+| garch_pu-zero | 60 | 0.520 | 0.926 | 0.029 | 0.264 | 1 of 8 | 1 of 8 |
+
+**60-day misses (all origins): share above p95 / below p5**
+
+- garch-zero: INTC 0.064/0.045; QCOM 0.065/0.027; MU 0.078/0.041; TXN 0.042/0.029; JPM 0.060/0.027; KO 0.060/0.029; XOM 0.057/0.028; SPY 0.021/0.030
+- garch_pu-zero: INTC 0.053/0.040; QCOM 0.043/0.024; MU 0.060/0.047; TXN 0.039/0.023; JPM 0.048/0.021; KO 0.056/0.029; XOM 0.040/0.019; SPY 0.019/0.028
+
+**Verdict: no default change.** On the holdout `garch_pu` is worse than plain GARCH at every
+horizon (mean CRPS +0.48%, +0.60% and +0.84% at 5/20/60 days). It is significantly worse on
+3, 2 and 2 of 8 tickers and significantly better on none, so it fails every part of the rule.
+The reason is the one Stage 1 already showed: outside NVDA, AMD and SMH the 60-day bands are
+not too narrow, so extra width costs sharpness (holdout 60-day cov90 0.912 → 0.926, VaR breaches
+3.2% → 2.9%). `garch_pu` and `garch_vov` stay as optional models (`--model garch_pu`,
+`--model garch_vov`) and are not recommended.
+
+**Conclusion on the 60-day bands:** the under-coverage in the main study was mostly NVDA, AMD and
+SMH beating a zero-drift median during an exceptional run. It is a hindsight effect of the ticker
+choice, not a width problem a variance model should fix. The vol-of-vol gap is real, but closing
+it by widening every forecast does not pay under a proper scoring rule.
+
 ## Decisions made
 
 - Bootstrap is two model names: `bootstrap` (iid) and `block_bootstrap` (stationary bootstrap of Politis & Romano, geometric block lengths). Default mean block length is round(n^(1/3)) of the fit window (8 for 500 days), set with `--block-size`.
