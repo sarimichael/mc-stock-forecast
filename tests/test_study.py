@@ -165,3 +165,19 @@ def test_backtest_records_cap_columns(prices):
     g = rec[rec.model == "garch"]
     assert g["stationary"].notna().all() and g["cap_path_share"].between(0, 1).all()
     assert rec.loc[rec.model == "gbm", "cap_path_share"].isna().all()
+
+
+def test_compare_windows_paired_on_common_origins():
+    from mcf.backtest import compare_windows
+
+    # true vol is constant: a longer window estimates it better, so it should not score worse
+    p = make_prices(n=1600, sigma=0.02, mu=0.0, seed=3)
+    recs = {w: run_backtest(p, {"gbm": lambda: GBM(drift="zero")}, horizons=(5, 20), window=w, step=5,
+                            n_paths=300, seed=1) for w in (100, 400)}
+    c = compare_windows(recs, step=5, baseline=100).set_index("horizon")
+    common = set(recs[100].origin_idx) & set(recs[400].origin_idx)
+    assert c.loc[5, "n"] == len({o for o in common if o + 5 < len(p)})
+    assert (c["window"] == 400).all() and (c["baseline_window"] == 100).all()
+    assert c.loc[5, "diff_pct"] < 0.5
+    same = compare_windows({100: recs[100], 101: recs[100]}, step=5, baseline=100)
+    assert (same["diff_pct"] == 0).all()

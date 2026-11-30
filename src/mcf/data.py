@@ -255,6 +255,9 @@ def load_prices(
         path.parent.mkdir(parents=True, exist_ok=True)
         prices.rename("adj_close").to_csv(path)
         splits.to_csv(spath)
+        # serve exactly what later cache reads will serve: the CSV round trip changes the last digit,
+        # which is enough to move a GARCH fit
+        prices = _clean(pd.read_csv(path, index_col=0, parse_dates=True).iloc[:, 0], ticker)
 
     if start is not None:
         prices = prices[prices.index >= pd.Timestamp(start)]

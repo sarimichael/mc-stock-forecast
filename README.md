@@ -15,11 +15,11 @@ pip install -e ".[dev]"
 mcf forecast --ticker NVDA --horizon 5 20 60 --paths 10000 --strike 180
 ```
 
-Defaults: ticker NVDA, horizons 5/20/60 trading days, fit on the last 500
-daily log returns, historical drift, seed 42. Historical drift is a
-directional view estimated with large error (over 500 days, one standard error
-is roughly ±30-40%/yr for NVDA); the forecast prints that error. `--drift zero`
-or `risk_free` gives a forecast without that view. For each horizon it prints
+Defaults: ticker NVDA, model GARCH(1,1)-t, zero drift (a martingale: no view
+on direction), horizons 5/20/60 trading days, fit on the last 500 daily log
+returns, seed 42. `--drift historical` extrapolates the window's mean return,
+a directional view estimated with large error (over 500 days, one standard
+error is roughly ±30-40%/yr for NVDA); the forecast then prints that error. For each horizon it prints
 percentile bands (5/25/50/75/95) of the price, P(S_T > K) with its Monte Carlo
 standard error, and the 95% Value-at-Risk of holding one share. It writes a fan
 chart and one terminal-price histogram per horizon to `outputs/`. Downloads

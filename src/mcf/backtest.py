@@ -279,6 +279,40 @@ def window_sensitivity(records_by_window: Mapping[int, pd.DataFrame], step: int)
     return out
 
 
+def compare_windows(records_by_window: Mapping[int, pd.DataFrame], step: int, baseline: int) -> pd.DataFrame:
+    """Paired CRPS comparison of each fit window against ``baseline``, per model and horizon.
+
+    Uses the origins every window shares (so the same random draws, which
+    depend only on the origin) and a Diebold-Mariano test with HAC
+    variance as in ``compare_crps``. ``diff_pct`` < 0 means the window
+    beats the baseline window.
+    """
+    common = None
+    for rec in records_by_window.values():
+        o = set(rec["origin_idx"].unique())
+        common = o if common is None else common & o
+    base = records_by_window[baseline]
+    base = base[base["origin_idx"].isin(common)]
+    out = []
+    for w, rec in records_by_window.items():
+        if w == baseline:
+            continue
+        rec = rec[rec["origin_idx"].isin(common)]
+        for (model, h), g in rec.groupby(["model", "horizon"]):
+            b = base[(base["model"] == model) & (base["horizon"] == h)].set_index("origin_idx")["crps_log"]
+            a = g.set_index("origin_idx")["crps_log"]
+            a, b = a.align(b, join="inner")
+            if len(a) < 2:
+                continue
+            n = len(a)
+            lag = max(1, math.ceil(h / step)) - 1 + int(4 * (n / 100) ** (2 / 9))
+            d = (a - b).sort_index().to_numpy()
+            _, p = metrics.diebold_mariano(d, lag)
+            out.append({"model": model, "horizon": h, "window": w, "baseline_window": baseline, "n": n,
+                        "diff_pct": float(100 * d.mean() / b.mean()), "p_value": float(p)})
+    return pd.DataFrame(out, columns=["model", "horizon", "window", "baseline_window", "n", "diff_pct", "p_value"])
+
+
 def cap_summary(records: pd.DataFrame) -> pd.DataFrame:
     """How often the GARCH volatility cap binds, per model (GARCH-family rows only).
 

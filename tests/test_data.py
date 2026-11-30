@@ -261,3 +261,9 @@ def test_load_prices_adjusted_known_split_is_quiet(tmp_path, monkeypatch, prices
         warnings.simplefilter("error", data.SuspectedSplitWarning)
         load_prices("NVDA", cache_dir=tmp_path)
         load_prices("NVDA", cache_dir=tmp_path)
+
+
+def test_fresh_download_and_cache_serve_identical_prices(tmp_path, fake_download):
+    a = load_prices("NVDA", cache_dir=tmp_path)  # downloaded
+    b = load_prices("NVDA", cache_dir=tmp_path)  # from the CSV cache
+    np.testing.assert_array_equal(a.to_numpy(), b.to_numpy())

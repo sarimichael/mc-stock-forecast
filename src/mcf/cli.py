@@ -26,8 +26,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="trading days ahead; one or more (default 5 20 60)")
     f.add_argument("--paths", type=int, default=10_000, help="number of simulated paths")
     f.add_argument("--strike", type=float, default=None, help="strike K for P(S_T > K); default S0")
-    f.add_argument("--model", choices=MODELS, default="gbm", help="simulator (default gbm)")
-    f.add_argument("--drift", choices=DRIFTS, default="historical")
+    f.add_argument("--model", choices=MODELS, default="garch", help="simulator (default garch)")
+    f.add_argument("--drift", choices=DRIFTS, default="zero", help="drift (default zero)")
     f.add_argument("--risk-free", type=float, default=0.04,
                    help="annual continuously compounded rate for --drift risk_free (default 0.04)")
     f.add_argument("--window", type=int, default=data.DEFAULT_WINDOW,
@@ -49,8 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="trading days ahead; one or more (default 5 20 60)")
     b.add_argument("--model", choices=MODELS, nargs="+", default=["gbm", "garch"],
                    help="simulators to compare (default: gbm garch)")
-    b.add_argument("--drift", choices=DRIFTS, nargs="+", default=["historical"],
-                   help="drift variants to compare (default: historical)")
+    b.add_argument("--drift", choices=DRIFTS, nargs="+", default=["zero"],
+                   help="drift variants to compare (default: zero)")
     b.add_argument("--risk-free", type=float, default=0.04)
     b.add_argument("--window", type=int, default=data.DEFAULT_WINDOW, help="fit window in daily returns")
     b.add_argument("--step", type=int, default=5, help="trading days between forecast origins (default 5)")
@@ -466,6 +466,21 @@ def run_study(args: argparse.Namespace) -> dict:
                         markdown_table(wide, c), ""]
         if sens_all:
             pd.concat(sens_all, ignore_index=True).to_csv(outdir / "window_sensitivity.csv", index=False)
+        wcomp = []
+        for t in tickers:
+            recs = {w: records[(t, w)] for w in windows if (t, w) in records}
+            if len(recs) > 1:
+                c = backtest.compare_windows(recs, args.step, baseline=main_w)
+                c.insert(0, "ticker", t)
+                wcomp.append(c)
+        if wcomp:
+            wc = pd.concat(wcomp, ignore_index=True).sort_values(["model", "horizon", "window", "ticker"])
+            wc.to_csv(outdir / "window_comparison.csv", index=False)
+            out += [f"### Windows vs {main_w} days: paired CRPS (common origins, Diebold-Mariano HAC)", "",
+                    "Negative = the longer window scores better than the main window.", "",
+                    markdown_table(wc, [("model", "model", "str"), ("horizon", "h", "int"), ("window", "window", "int"),
+                                        ("ticker", "ticker", "str"), ("n", "n", "int"),
+                                        ("diff_pct", f"CRPS vs w{main_w}", "pct"), ("p_value", "DM p", "p")]), ""]
 
     # 5. cap statistics
     caps = []

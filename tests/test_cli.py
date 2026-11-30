@@ -20,7 +20,7 @@ def test_defaults_follow_project_spec():
     assert a.ticker == "NVDA"
     assert a.horizon == [5, 20, 60]
     assert a.window == 500
-    assert a.drift == "historical"
+    assert a.model == "garch" and a.drift == "zero"
 
 
 def test_forecast_prints_and_saves(tmp_path, fake_download, capsys):
@@ -115,7 +115,7 @@ def test_backtest_command(tmp_path, fake_download, capsys):
 def test_backtest_defaults():
     a = cli.build_parser().parse_args(["backtest"])
     assert a.ticker == "NVDA" and a.window == 500 and a.horizon == [5, 20, 60]
-    assert a.model == ["gbm", "garch"] and a.drift == ["historical"]
+    assert a.model == ["gbm", "garch"] and a.drift == ["zero"]
     assert a.dist == "t" and not a.asymmetric
 
 
@@ -133,13 +133,13 @@ def test_backtest_gbm_vs_garch(tmp_path, fake_download, capsys):
     assert rc == 0
     out = capsys.readouterr().out
     assert "GBM, GARCH(1,1)-t" in out
-    assert "CRPS vs gbm-historical" in out and "garch-historical" in out
+    assert "CRPS vs gbm-zero" in out and "garch-zero" in out
     summary = pd.read_csv(next((tmp_path / "out").glob("*_summary.csv")))
-    assert set(summary["model"]) == {"gbm-historical", "garch-historical"}
+    assert set(summary["model"]) == {"gbm-zero", "garch-zero"}
 
 
 def test_forecast_prints_drift_uncertainty_and_mc_caveat(tmp_path, fake_download, capsys):
-    res = run(tmp_path, "--no-plots")
+    res = run(tmp_path, "--no-plots", "--model", "gbm", "--drift", "historical")
     out = capsys.readouterr().out
     m = res["model"]
     assert "log drift" in out and "arithmetic mu" in out
@@ -147,7 +147,7 @@ def test_forecast_prints_drift_uncertainty_and_mc_caveat(tmp_path, fake_download
     assert m.drift_standard_error == pytest.approx(m.sigma_ / np.sqrt(m.n_obs_) * 252)
     assert "excludes parameter and model uncertainty" in out
     assert "adjusted units" not in out  # only for --asof
-    run(tmp_path, "--no-plots", "--drift", "zero")
+    run(tmp_path, "--no-plots", "--model", "gbm", "--drift", "zero")
     assert "directional view" not in capsys.readouterr().out
 
 
@@ -157,7 +157,7 @@ def test_asof_forecast_warns_prices_are_adjusted(tmp_path, fake_download, capsys
 
 
 def test_garch_forecast_reports_drift_error(tmp_path, fake_download, capsys):
-    res = run(tmp_path, "--no-plots", "--model", "garch", "--horizon", "5")
+    res = run(tmp_path, "--no-plots", "--model", "garch", "--drift", "historical", "--horizon", "5")
     out = capsys.readouterr().out
     assert f"±{res['model'].drift_standard_error:.1%}/yr" in out
 
