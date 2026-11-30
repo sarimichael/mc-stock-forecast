@@ -185,3 +185,9 @@ def test_forecast_with_gbm_t(tmp_path, fake_download, capsys):
     res = run(tmp_path, "--no-plots", "--model", "gbm_t", "--horizon", "5")
     out = capsys.readouterr().out
     assert "GBM-t" in out and f"nu {res['model'].nu_:.1f}" in out
+
+
+def test_forecast_with_jump(tmp_path, fake_download, capsys):
+    run(tmp_path, "--no-plots", "--model", "jump", "--horizon", "5")
+    out = capsys.readouterr().out
+    assert "Merton jump-diffusion" in out and "jumps/yr" in out

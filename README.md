@@ -40,6 +40,9 @@ cache), `--no-plots`.
 - **gbm**: geometric Brownian motion, constant volatility from the fit window.
 - **gbm_t**: GBM with Student-t shocks scaled to the window's sample variance;
   the degrees of freedom are a profile maximum-likelihood fit (2.05 to 500).
+- **jump**: Merton jump-diffusion. Window returns beyond 3 standard deviations
+  (re-estimated iteratively on the remaining days) are jumps; their rate, mean
+  and spread give Poisson-normal jumps on top of a Gaussian diffusion.
 - **garch**: GARCH(1,1) with Student-t shocks (`--dist normal` for Gaussian,
   `--asymmetric` for GJR, where drops raise volatility more than rallies).
   Volatility starts from its current level and mean-reverts toward the

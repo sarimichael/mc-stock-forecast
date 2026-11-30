@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 import numpy as np
 
 DRIFTS = ("historical", "zero", "risk_free")
-MODELS = ("gbm", "gbm_t", "garch", "bootstrap", "block_bootstrap")
+MODELS = ("gbm", "gbm_t", "jump", "garch", "bootstrap", "block_bootstrap")
 TRADING_DAYS_PER_YEAR = 252
 
 
@@ -184,6 +184,109 @@ class GBMT(GBM):
         out[:, 0] = S0
         out[:, 1:] = S0 * np.exp(np.cumsum(self.log_drift_ + self.sigma_ * shocks, axis=1))
         return out
+
+
+class MertonJump(Simulator):
+    """Merton jump-diffusion with daily steps.
+
+    Each step's log return is c + sigma_d * Z + sum_{k=1..N} J_k with
+    N ~ Poisson(lambda), J_k ~ N(mu_J, s_J^2).
+
+    Estimation from the window: returns more than ``threshold`` (3) standard
+    deviations from the mean are jumps; the mean and sigma are re-estimated
+    on the remaining days and the split is repeated until it no longer
+    changes. sigma_d is corrected for the truncation at +-threshold sigma.
+    lambda is the share of jump days; mu_J and s_J^2 are the mean and the
+    excess variance (over sigma_d^2) of jump-day returns net of the
+    diffusion mean. Jumps smaller than the threshold go undetected (lambda
+    biased low, jump sizes biased large), and the ~0.27% of ordinary days
+    beyond 3 sigma are counted as jumps, which biases s_J up.
+
+    ``drift``: ``"historical"`` matches the window's mean log return;
+    ``"zero"`` / ``"risk_free"`` set c = target - sigma_d^2/2 - lambda*k with
+    k = exp(mu_J + s_J^2/2) - 1 (the exact Merton compensator), so E[S_T] =
+    S0 (or S0 exp(rT)).
+    """
+
+    def __init__(self, drift: str = "historical", risk_free_rate: float = 0.04, threshold: float = 3.0,
+                 periods_per_year: int = TRADING_DAYS_PER_YEAR):
+        if drift not in DRIFTS:
+            raise ValueError(f"drift must be one of {DRIFTS}, got {drift!r}")
+        if not threshold > 0:
+            raise ValueError("threshold must be > 0")
+        self.drift = drift
+        self.risk_free_rate = float(risk_free_rate)
+        self.threshold = float(threshold)
+        self.periods_per_year = int(periods_per_year)
+
+    def fit(self, log_returns) -> "MertonJump":
+        from scipy.stats import norm
+
+        r = np.asarray(log_returns, dtype=float)
+        r = r[np.isfinite(r)]
+        if r.size < 50:
+            raise ValueError("need at least 50 finite log returns to fit a jump-diffusion")
+        c = self.threshold
+        trunc = 1.0 - 2.0 * c * norm.pdf(c) / (2.0 * norm.cdf(c) - 1.0)  # var of N(0,1) truncated at +-c
+        jump = np.zeros(r.size, dtype=bool)
+        m_d, s_d = float(r.mean()), float(r.std(ddof=1))
+        for _ in range(20):
+            new = np.abs(r - m_d) > c * s_d
+            if np.array_equal(new, jump):
+                break
+            jump = new
+            body = r[~jump]
+            m_d = float(body.mean())
+            s_d = float(body.std(ddof=1) / np.sqrt(trunc))
+        self.n_obs_ = int(r.size)
+        self.mean_log_return_ = float(r.mean())
+        self.sample_sigma_ = float(r.std(ddof=1))
+        self.is_jump_ = jump
+        self.n_jumps_ = int(jump.sum())
+        self.sigma_d_ = s_d
+        self.lambda_ = self.n_jumps_ / r.size
+        sizes = r[jump] - m_d
+        self.mu_j_ = float(sizes.mean()) if sizes.size else 0.0
+        self.s_j_ = float(np.sqrt(max(sizes.var(ddof=1) - s_d**2, 0.0))) if sizes.size > 1 else 0.0
+        k = np.exp(self.mu_j_ + 0.5 * self.s_j_**2) - 1.0
+        if self.drift == "historical":
+            self.c_ = self.mean_log_return_ - self.lambda_ * self.mu_j_
+        else:
+            target = 0.0 if self.drift == "zero" else self.risk_free_rate / self.periods_per_year
+            self.c_ = target - 0.5 * s_d**2 - self.lambda_ * k
+        return self
+
+    def simulate(self, S0: float, horizon: int, n_paths: int, rng: np.random.Generator) -> np.ndarray:
+        if not hasattr(self, "c_"):
+            raise RuntimeError("MertonJump must be fit() before simulate()")
+        _validate_sim_args(S0, horizon, n_paths, rng)
+        n, H = int(n_paths), int(horizon)
+        z = rng.standard_normal((n, H))
+        N = rng.poisson(self.lambda_, (n, H))
+        zj = rng.standard_normal((n, H))
+        steps = self.c_ + self.sigma_d_ * z + N * self.mu_j_ + np.sqrt(N) * self.s_j_ * zj
+        out = np.empty((n, H + 1))
+        out[:, 0] = S0
+        out[:, 1:] = S0 * np.exp(np.cumsum(steps, axis=1))
+        return out
+
+    @property
+    def annual_volatility(self) -> float:
+        """Total volatility: diffusion plus jumps."""
+        var = self.sigma_d_**2 + self.lambda_ * (self.mu_j_**2 + self.s_j_**2)
+        return float(np.sqrt(var * self.periods_per_year))
+
+    @property
+    def annual_log_drift(self) -> float:
+        return (self.c_ + self.lambda_ * self.mu_j_) * self.periods_per_year
+
+    @property
+    def jumps_per_year(self) -> float:
+        return self.lambda_ * self.periods_per_year
+
+    @property
+    def drift_standard_error(self) -> float:
+        return self.sample_sigma_ / np.sqrt(self.n_obs_) * self.periods_per_year
 
 
 class GARCH(Simulator):
@@ -446,6 +549,8 @@ def make_simulator(model: str, drift: str = "historical", risk_free_rate: float 
         return GBM(drift=drift, risk_free_rate=risk_free_rate, **kw)
     if model == "gbm_t":
         return GBMT(drift=drift, risk_free_rate=risk_free_rate, **kw)
+    if model == "jump":
+        return MertonJump(drift=drift, risk_free_rate=risk_free_rate, **kw)
     if model == "garch":
         return GARCH(drift=drift, risk_free_rate=risk_free_rate, **kw)
     if model == "bootstrap":
