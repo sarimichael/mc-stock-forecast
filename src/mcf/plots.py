@@ -229,7 +229,8 @@ def crps_skill_chart(ranking: pd.DataFrame, out_path: str | Path, title: str, ba
         ax.hlines(y, 0, g["mean_diff_pct"], color=GRID, linewidth=2, zorder=1)
         ax.scatter(g["mean_diff_pct"], y, s=36, color=BLUE, edgecolor="white", linewidth=1.5, zorder=3)
         for yi, v in zip(y, g["mean_diff_pct"]):
-            ax.annotate(f"{v:+.1f}%", (v, yi), xytext=(6 if v >= 0 else -6, 0), textcoords="offset points",
+            txt = "0.0%" if abs(v) < 0.05 else f"{v:+.1f}%"
+            ax.annotate(txt, (v, yi), xytext=(6 if v >= 0 else -6, 0), textcoords="offset points",
                         ha="left" if v >= 0 else "right", va="center", fontsize=7, color=TEXT_2)
         lim = max(0.5, float(np.nanmax(np.abs(ranking["mean_diff_pct"])))) * 1.45
         ax.set_xlim(-lim, lim)
@@ -264,16 +265,21 @@ def earnings_coverage_chart(split: pd.DataFrame, models: list[str], labels: list
             for px, v in zip(pos, vals):
                 ax.annotate(f"{v:.2f}", (px, v), xytext=(0, 2), textcoords="offset points", ha="center",
                             fontsize=7, color=TEXT)
-        ax.axhline(target, color=TEXT, linestyle="--", linewidth=1, zorder=3)
-        ax.annotate(f"target {target:.2f}", (len(groups) - 0.5, target), xytext=(0, 3), textcoords="offset points",
-                    ha="right", fontsize=7, color=TEXT_2)
+        ax.axhline(target, color=TEXT, linestyle="--", linewidth=1, zorder=3, label=f"target {target:.2f}")
         ax.set_xticks(x, [f"{t}\n{'earnings' if e else 'no earnings'}" for t, e in groups], fontsize=8)
-        ax.set_ylim(0.5, 1.0)
-        ax.set_title(f"{h}-day windows", fontsize=9, color=TEXT)
+        ax.set_ylim(0.0, 1.08)  # bars start at zero
+        ax.set_title(f"{h}-day windows", fontsize=9, color=TEXT, pad=4)
     axes[0].set_ylabel("Share of outcomes inside the 90% band", fontsize=8, color=TEXT_2)
-    axes[0].legend(loc="lower left", frameon=False, fontsize=8, labelcolor=TEXT)
+    handles, labs = axes[0].get_legend_handles_labels()
     fig.suptitle(title, x=0.01, ha="left", fontsize=11, color=TEXT)
-    return _finish(fig, out_path)
+    fig.tight_layout(rect=(0, 0, 1, 0.88))
+    fig.legend(handles, labs, loc="upper left", bbox_to_anchor=(0.01, 0.93), ncol=len(labs), frameon=False,
+               fontsize=8, labelcolor=TEXT)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, facecolor="white")
+    plt.close(fig)
+    return out_path
 
 
 def vol_term_chart(h_iv, sd_iv, h_model, sd_model, out_path: str | Path, title: str,

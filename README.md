@@ -1,134 +1,221 @@
 # mc-stock-forecast
 
-Probabilistic stock price forecasting with Monte Carlo simulation. The goal is
-calibrated distributions of future prices, not point predictions of direction.
+**How wide should the range for NVIDIA's share price be 5, 20 and 60 trading days from now, and
+which model gets that range right?**
 
-## Install
+This project forecasts the *distribution* of future stock prices with Monte Carlo simulation and
+then tests, honestly, whether those distributions were right. It runs eight models through a
+walk-forward backtest on 25 years of NVDA, AMD and SMH (a semiconductor ETF). Each model is scored
+with proper scoring rules and calibration tests, and compared against what the options market
+prices.
+
+![NVDA 60-day forecast fan chart](docs/img/forecast_fan.png)
+
+*Default model (GARCH(1,1) with Student-t shocks, zero drift): the median, 25–75% and 5–95% bands
+for the next 60 trading days, with 30 sample paths and the last 120 days of history.*
+
+## The question, and what this is not
+
+It is **not** a "will NVDA go up?" model. The goal is calibrated uncertainty: a 90% band should
+contain the outcome 90% of the time, and a 5% Value-at-Risk should be breached 5% of the time. Not
+more and not less. That is what risk limits, option pricing and position sizing need.
+
+## Why Monte Carlo can't predict direction
+
+A simulation returns only what it is given. The one directional input is the drift, the expected
+daily return, and it cannot be estimated usefully:
+
+- NVDA's daily volatility is about 3%. Over a 500-day window, the standard error of the sample mean
+  is 3%/√500, which is **about ±35% a year**. That is larger than any plausible true drift, so the
+  "historical drift" is mostly noise. Extrapolating it states a confident view on direction that
+  the data cannot support.
+- Volatility, by contrast, *is* forecastable: big moves cluster, and GARCH models exploit that.
+
+So the default is **zero drift** (a martingale: today's price is the expected future price), and
+the forecast prints the drift's standard error whenever `--drift historical` is chosen. In the
+backtest, historical drift sometimes scores better. That happens only because NVDA, AMD and SMH
+were picked after they had already risen enormously (see Limitations).
+
+## Models
+
+All eight share one contract, `fit(log_returns) -> self` and
+`simulate(S0, horizon, n_paths, rng) -> (n_paths, horizon + 1)` prices, and are built by
+`make_simulator`.
+
+| model | idea | fitted from (the 500 daily returns before the forecast date) |
+|---|---|---|
+| `gbm` | geometric Brownian motion: constant volatility, normal returns | sample sd |
+| `gbm_t` | GBM with fat-tailed Student-t shocks | sd + degrees of freedom by profile maximum likelihood |
+| `jump` | Merton jump-diffusion | returns beyond 3σ become Poisson jumps (iterative, truncation-corrected) |
+| `garch` | GARCH(1,1)-t: volatility clusters and mean-reverts | maximum likelihood (`arch`) |
+| `garch_earn` | `garch` + a jump on scheduled earnings days | jump size from past earnings-day moves in the window |
+| `fhs` | filtered historical simulation: GARCH volatility, empirical shocks | GARCH fit + resampled standardized residuals |
+| `bootstrap` | resample past daily returns | the window itself |
+| `block_bootstrap` | resample blocks of consecutive days (stationary bootstrap) | the window itself |
+
+GARCH-type paths have their simulated variance capped at 25 × max(sample variance, today's
+conditional variance), to stop rare runaway paths (see Limitations).
+
+## How the backtest works
+
+- **Walk-forward, no look-ahead.** Every 5 trading days (e.g. 1,301 dates for NVDA since 2001), each
+  model is re-fit on the 500 daily returns ending at that day's close. It simulates 2,000 paths and
+  is scored against the realized price 5, 20 and 60 days later. Tests change every price after a
+  cut-off and assert that no forecast made before it moves. The earnings jump uses only earnings
+  days already inside the fit window.
+- **Shared draws.** At each date every model is driven by the same random numbers (common random
+  numbers), so differences between models are not simulation noise.
+- **Scoring.**
+  - **CRPS** of log(S_T/S0): a proper scoring rule for the whole distribution. Lower is better;
+    mean and median are reported.
+  - **Coverage** of the 50% and 90% bands.
+  - **PIT** histograms.
+  - The **95% VaR** breach rate, with a Kupiec test.
+- **Diebold-Mariano with HAC variance.** Forecasts made 5 days apart with a 20-day horizon overlap,
+  so their score differences are autocorrelated. A plain t-test would overstate significance, so
+  model comparisons use a Diebold-Mariano test with Newey-West variance over all dates.
+- **Independent origins.** Calibration tests use only non-overlapping forecasts. Any result built on
+  fewer than 150 independent forecasts is marked ⚠ in [RESULTS.md](RESULTS.md).
+
+## Results
+
+![CRPS vs GBM by model and horizon](docs/img/crps_vs_gbm.png)
+
+All differences below are CRPS against GBM with zero drift, averaged over NVDA, AMD and SMH (zero
+drift throughout; negative = better):
+
+| horizon | best model | CRPS vs GBM | runners-up | can we tell them apart? |
+|---|---|---:|---|---|
+| 5 days | `garch_earn` | −1.6% | `fhs` −1.3%, `garch` −1.2% | yes: GARCH-type gains are significant on all three tickers |
+| 20 days | `fhs`, `garch_earn`, `garch` | −0.6% to −0.7% | `block_bootstrap` −0.5% | barely: significant on SMH only |
+| 60 days ⚠ | none | within ±0.3% | | no: about 100 independent periods per ticker |
+
+Calibration, averaged over the three tickers (targets: cov50 0.50, cov90 0.90, VaR 0.05):
+
+| model | 5d cov50 / cov90 / VaR | 20d cov50 / cov90 / VaR | 60d cov50 / cov90 / VaR |
+|---|---|---|---|
+| `gbm` | 0.56 / 0.91 / 4.5% | 0.53 / 0.90 / 4.4% | 0.47 / 0.88 / 4.1% |
+| `garch` | 0.49 / 0.89 / 5.0% | 0.48 / 0.88 / 4.6% | 0.43 / 0.86 / 4.5% |
+| `garch_earn` | 0.50 / 0.90 / 4.7% | 0.49 / 0.89 / 4.2% | 0.44 / 0.88 / 4.1% |
+
+At 5 days GBM's bands are too wide in calm periods (its 50% band holds 56% of outcomes), while
+GARCH adapts to the current volatility level. Everything is somewhat too narrow at 60 days.
+
+![Interval calibration for NVDA](docs/img/calibration.png)
+
+## The earnings finding
+
+Quarterly earnings move NVDA and AMD about 3.5× more than an ordinary day (mean absolute move of
+7.6% and 8.2% on reaction days, against 2.2% and 2.5%). No standard model knows when earnings are
+coming. In 5-day windows that contain an earnings day, their 90% bands caught only **0.62–0.73** of
+outcomes, and the 95% VaR was breached 12–20% of the time.
+
+`garch_earn` adds one jump on each scheduled earnings day. Its size is estimated only from earnings
+days already in the fit window:
+
+![90% coverage with and without earnings](docs/img/earnings_coverage.png)
+
+| 5-day windows with earnings | 90% band coverage | VaR breaches (target 5%) |
+|---|---|---|
+| NVDA: GARCH-t → `garch_earn` | 0.67 → **0.90** | 12.5% → **4.2%** |
+| AMD: GARCH-t → `garch_earn` | 0.65 → **0.85** | 19.4% → **10.2%** |
+
+This fixes NVDA and halves the problem on AMD. Each subgroup has only about 97 independent
+forecasts (⚠), but the effect is far larger than the noise.
+
+## Options market vs the model
+
+`mcf iv` pulls the live NVDA option chain. It inverts Black-Scholes on bid/ask mids to get
+at-the-money implied vol, and compares the implied spread of returns with the model's:
+
+![Options vs GARCH-t](docs/img/iv_vs_garch.png)
+
+| horizon (expiry) | options: sd of log return | GARCH-t | ratio |
+|---|---:|---:|---:|
+| 5 days (Dec 4) | 11.7% | 16.1% | 1.37 |
+| 19 days (Dec 24) | 18.1% | 23.9% | 1.32 |
+| 56 days (Feb 19) | 27.4% | 30.8% | 1.12 |
+
+After NVDA's recent sharp drop, GARCH-t expects roughly a third more short-term volatility than the
+market does, converging at longer horizons. For the next earnings report (2027-02-25) the
+term-structure bump implies a **5.7%** one-sd move. That compares with `garch_earn`'s 4.4%, fitted
+from past reports, and a realized 5.2% rms over NVDA's last eight. The table is a single snapshot of
+the 2026-11-27 closing quotes, not a backtest.
+
+## Limitations
+
+- **NVDA was chosen in hindsight.** It, AMD and SMH are among the best-performing stocks of the
+  period. That is why historical drift sometimes "wins" the backtest. A fair test would use a
+  universe chosen at each date, including stocks that failed.
+- **The drift is noise.** Its standard error over 500 days is about ±35% a year for NVDA. The
+  default zero drift avoids the problem rather than solving it.
+- **60-day results are thin.** NVDA and SMH have about 100 non-overlapping 60-day periods, AMD 187.
+  The models cannot be ranked at that horizon, and over 100 unadjusted p-values are printed across
+  the study.
+- **The variance cap is a safeguard, not a model.** Heavy-tailed GARCH fits can send a few
+  simulated paths to absurd prices. AMD in 2016 reached 10²⁰ × S0 before the cap was extended to
+  every fit. The cap binds on 0.6% of paths on average, but on more than 1% of paths at up to 13% of
+  AMD forecast dates, and it trims the most extreme tail by design.
+- **Earnings data** come from Yahoo (about 100 reports back to 2002, kept in an editable CSV). The
+  jump size is estimated from only about 8 past reports per window. AMD's earnings-week VaR is still
+  breached twice as often as it should be.
+- Also: daily closes only, yfinance data quality, and no trading costs or strategy. This measures
+  forecast quality, not profit.
+
+## Run it
 
 ```bash
 pip install -e ".[dev]"
 ```
 
-## Usage
-
 ```bash
-mcf forecast --ticker NVDA --horizon 5 20 60 --paths 10000 --strike 180
+mcf forecast --ticker NVDA --horizon 5 20 60
 ```
 
-Defaults: ticker NVDA, model GARCH(1,1)-t, zero drift (a martingale: no view
-on direction), horizons 5/20/60 trading days, fit on the last 500 daily log
-returns, seed 42. `--drift historical` extrapolates the window's mean return,
-a directional view estimated with large error (over 500 days, one standard
-error is roughly ±30-40%/yr for NVDA); the forecast then prints that error. For each horizon it prints
-percentile bands (5/25/50/75/95) of the price, P(S_T > K) with its Monte Carlo
-standard error, and the 95% Value-at-Risk of holding one share. It writes a fan
-chart and one terminal-price histogram per horizon to `outputs/`. Downloads
-are cached in `data/`. Comparison tickers: AMD, SMH.
-
-Prices are yfinance adjusted closes, so NVDA's 4:1 (2021) and 10:1 (2024)
-splits are already folded in. A warning is raised if any one-day move looks
-like an unadjusted split, if trading days are missing, or if fewer than 250
-returns are available.
-
-Options: `--model {gbm,gbm_t,jump,garch,garch_earn,fhs,bootstrap,block_bootstrap}` (default gbm), `--drift {historical,zero,risk_free}`, `--risk-free 0.04`,
-`--window N` (0 = all history), `--seed`, `--asof YYYY-MM-DD` (forecast as of a
-past date; only closes strictly before it are used), `--refresh` (ignore the
-cache), `--no-plots`.
-
-## Models
-
-- **gbm**: geometric Brownian motion, constant volatility from the fit window.
-- **gbm_t**: GBM with Student-t shocks scaled to the window's sample variance;
-  the degrees of freedom are a profile maximum-likelihood fit (2.05 to 500).
-- **jump**: Merton jump-diffusion. Window returns beyond 3 standard deviations
-  (re-estimated iteratively on the remaining days) are jumps; their rate, mean
-  and spread give Poisson-normal jumps on top of a Gaussian diffusion.
-- **garch**: GARCH(1,1) with Student-t shocks (`--dist normal` for Gaussian,
-  `--asymmetric` for GJR, where drops raise volatility more than rallies).
-  Volatility starts from its current level and mean-reverts toward the
-  long-run level. Heavy-tailed fits can blow up a few paths (AMD 2016 reached
-  1e20 x S0), so for every fit the simulated variance is capped at 25 x
-  max(sample variance, the conditional variance at the origin): post-crash
-  volatility is kept in full on day one, and only runaway paths are stopped.
-  The backtest records non-stationary and non-converged fits and how often the
-  cap binds.
-- **garch_earn**: `garch` plus a normal jump on every known earnings reaction
-  day inside the horizon; the jump's variance is the average excess of past
-  earnings-day squared returns (inside the fit window, so before the origin)
-  over GARCH's conditional variance. Earnings dates come from
-  `data/earnings/TICKER.csv`; without them it is plain `garch`.
-- **fhs**: filtered historical simulation: GARCH(1,1)-t volatility (same fit,
-  options and cap rule as `garch`) with shocks resampled from the window's
-  standardized residuals, so their empirical skew and tails are kept.
-- **bootstrap**: iid resampling of the fit window's daily log returns (keeps
-  their fat tails and skew, not their volatility clustering).
-- **block_bootstrap**: stationary block bootstrap (Politis & Romano) of the
-  window returns, geometric block lengths with mean `--block-size` (default
-  round(window^(1/3)), 8 days for 500), so short-range clustering is kept.
-
-## Backtest
-
 ```bash
-mcf backtest --ticker NVDA
+mcf backtest --ticker NVDA --model gbm garch garch_earn
 ```
-
-Rolling-origin calibration check. Every `--step` trading days (default 5) a
-fresh model is fit on the `--window` returns ending at that close (no
-look-ahead), simulated forward, and scored against the realized price at each
-horizon. Every combination of `--model` (default: gbm garch) and `--drift`
-(default: historical) is compared, using the same random draws at every
-origin (seeded by origin, so a forecast does not depend on which other origins
-are run). With more than one model, a paired CRPS comparison against the first
-model is printed: a Diebold-Mariano test over all origins with a Newey-West
-(HAC) variance, since overlapping forecasts give autocorrelated differences.
-
-Reported per horizon and model:
-
-| column | meaning | target |
-|---|---|---|
-| cov50, cov90 | share of realized prices inside the 25–75 / 5–95 bands | 0.50, 0.90 |
-| VaR95 | share of losses beyond the 95% VaR, all origins | 0.05 |
-| VaR95ind | the same on the non-overlapping origins kupiec_p tests | 0.05 |
-| kupiec_p | Kupiec test that the VaR rate is 5% | p-value (see below) |
-| pit_mean, pit_sd | moments of the PIT values; sd above target = bands too narrow | 0.50, 0.289 |
-| ks_p | KS test that PIT values are uniform | p-value (see below) |
-| CRPS, CRPSmed | mean and median CRPS of log(S_T / S0), the overall score | lower is better |
-
-A small p-value is evidence of miscalibration; p > 0.05 is only a failure to
-reject, not evidence of calibration. With a 60-day horizon there are only about
-100 non-overlapping NVDA origins, so these tests have little power, and a run
-prints a dozen or more p-values with no multiple-testing adjustment. Read the
-coverage and PIT columns as effect sizes alongside them.
-
-Overlapping forecasts are correlated, so the tests (kupiec_p, ks_p) use only
-origins at least one horizon apart (`n_ind`). For GARCH, the share of
-non-stationary and non-converged fits and how often the variance cap bound are printed and
-recorded per origin. Outputs: records and summary
-CSVs, a PIT histogram grid and a calibration curve in `outputs/`.
-
-## Study
 
 ```bash
 mcf study
 ```
 
-Runs every model with historical and zero drift on NVDA, AMD and SMH and
-writes `outputs/study/tables.md` plus CSVs:
+```bash
+mcf iv --ticker NVDA
+```
 
-1. main results per ticker and horizon (window 500), with Diebold-Mariano
-   CRPS comparisons against GBM-historical and a cross-ticker ranking;
-2. NVDA and AMD split into forecast windows with and without an earnings
-   reaction day (dates from yfinance, kept in the editable
-   `data/earnings/TICKER.csv`, columns `date,time` in New York time; an
-   announcement at or after 16:00 reacts the next trading day);
-3. fit-window sensitivity (500/1000/2000) on the origins all windows share;
-4. how often the GARCH volatility cap binds.
-
-Rows resting on fewer than 150 non-overlapping origins are marked ⚠.
-Results of the last run are written up in `RESULTS.md`.
-
-## Tests
+```bash
+mcf charts
+```
 
 ```bash
 pytest
+```
+
+- `forecast`: percentile bands, P(S_T > K) and VaR for each horizon, plus a fan chart and
+  histograms. Options: `--model`, `--drift {zero,historical,risk_free}`, `--window`, `--asof
+  YYYY-MM-DD` (only data strictly before that date), `--strike`, `--seed`.
+- `backtest`: the walk-forward evaluation for chosen models and drifts.
+- `study`: every model × drift on NVDA, AMD and SMH. It adds the earnings split, fit-window
+  sensitivity (500/1000/2000 days) and cap statistics, writing them to `outputs/study/`. The full
+  write-up, including every table and the decisions made along the way, is in
+  [RESULTS.md](RESULTS.md).
+- `iv`: the options comparison above.
+- `charts`: regenerates `docs/img/` from the study and iv outputs.
+
+Prices are split-adjusted Yahoo closes (NVDA split 4:1 in 2021 and 10:1 in 2024), cached in
+`data/`. The adjustment is checked against Yahoo's own split history. Everything is seeded and
+reproducible.
+
+## Layout
+
+```
+src/mcf/
+  data.py        prices, splits, gaps, earnings dates, option chains
+  simulators.py  the eight models
+  metrics.py     CRPS, PIT, Kupiec, coverage, Diebold-Mariano, Black-Scholes / implied vol
+  backtest.py    walk-forward engine, calibration summaries, earnings split, window comparison
+  plots.py       fan chart, histograms, calibration and report charts
+  cli.py         mcf forecast | backtest | study | iv | charts
+tests/           pytest suite on synthetic data (plus one real-AMD regression fixture)
 ```
