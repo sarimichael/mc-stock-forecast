@@ -139,7 +139,10 @@ def summarize(records: pd.DataFrame, step: int) -> pd.DataFrame:
     sd above target means bands too narrow), ks_p (KS test of PIT
     uniformity), var_rate (95% VaR exceedance rate over all origins; target
     0.05), var_rate_indep (the rate on the subsample the Kupiec test uses),
-    kupiec_p, crps / crps_median (mean / median CRPS of log(S_T / S0);
+    kupiec_p, christ_ind_p / christ_cc_p (Christoffersen independence and
+    conditional-coverage tests on the same non-overlapping origins, in time
+    order; breach_after_breach is the count of consecutive breaches n11),
+    crps / crps_median (mean / median CRPS of log(S_T / S0);
     lower is better), and
     nonstationary / nonconverged (share of fits so flagged; NaN for models
     that do not report it).
@@ -152,6 +155,9 @@ def summarize(records: pd.DataFrame, step: int) -> pd.DataFrame:
         gi = indep[(indep["model"] == model) & (indep["horizon"] == h)]
         x = int(gi["var_exceeded"].sum())
         _, kup_p = metrics.kupiec_pof(x, len(gi), 1 - VAR_LEVEL)
+        hits = gi.sort_values("origin_idx")["var_exceeded"].to_numpy(dtype=bool)  # time order
+        _, ind_p, trans = metrics.christoffersen_independence(hits)
+        _, cc_p = metrics.christoffersen_cc(hits, 1 - VAR_LEVEL)
         ks_p = kstest(gi["pit"], "uniform").pvalue if len(gi) >= 2 else float("nan")
         out.append({
             "model": model,
@@ -166,6 +172,9 @@ def summarize(records: pd.DataFrame, step: int) -> pd.DataFrame:
             "var_rate": float(g["var_exceeded"].mean()),
             "var_rate_indep": float(gi["var_exceeded"].mean()) if len(gi) else float("nan"),
             "kupiec_p": kup_p,
+            "christ_ind_p": ind_p,
+            "christ_cc_p": cc_p,
+            "breach_after_breach": trans["n11"],
             "crps": float(g["crps_log"].mean()),
             "crps_median": float(g["crps_log"].median()),
             "nonstationary": _flag_share(g, "stationary"),

@@ -434,12 +434,15 @@ def run_study(args: argparse.Namespace) -> dict:
     main.to_csv(outdir / "main_summary.csv", index=False)
     cols = [("model", "model", "str"), ("n_indep", "n_ind", "int"), ("flag", "", "str"),
             ("cov50", "cov50", "rate"), ("cov90", "cov90", "rate"), ("var_rate", "VaR95", "rate"),
-            ("kupiec_p", "kupiec_p", "p"), ("pit_mean", "pit_mean", "rate"), ("pit_sd", "pit_sd", "rate"),
+            ("kupiec_p", "kupiec_p", "p"), ("christ_ind_p", "Chr ind p", "p"), ("christ_cc_p", "Chr cc p", "p"),
+            ("pit_mean", "pit_mean", "rate"), ("pit_sd", "pit_sd", "rate"),
             ("ks_p", "ks_p", "p"), ("crps", "CRPS", "crps"), ("crps_median", "CRPS med", "crps"),
             ("diff_pct", f"vs {baseline}", "pct"),
             ("p_value", "DM p", "p")]
     out += [f"## 1. Main results (window {main_w}, all origins)", "",
-            "Targets: cov50 0.50, cov90 0.90, VaR95 0.05, pit_mean 0.50, pit_sd 0.289. `vs` is the mean CRPS "
+            "Targets: cov50 0.50, cov90 0.90, VaR95 0.05, pit_mean 0.50, pit_sd 0.289. Chr ind / cc p: "
+            "Christoffersen independence and conditional-coverage tests of the 95% VaR breaches (non-overlapping "
+            "origins, time order). `vs` is the mean CRPS "
             f"difference against {baseline} (negative = better); DM p is the Diebold-Mariano HAC p-value. "
             "CRPS is scored on log(S_T / S0); CRPS med is the median over origins.", ""]
     for t in tickers:

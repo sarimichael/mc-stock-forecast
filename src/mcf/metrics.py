@@ -82,6 +82,67 @@ def kupiec_pof(exceedances: int, n: int, p: float) -> tuple[float, float]:
     return float(lr), float(chi2.sf(lr, df=1))
 
 
+def _xlogp(n: float, q: float) -> float:
+    """n * log(q) with the convention 0 * log(0) = 0."""
+    return float(n * np.log(q)) if n > 0 else 0.0
+
+
+def breach_transitions(hits) -> dict:
+    """Counts n_ij of a breach indicator moving from state i to state j on consecutive observations."""
+    h = np.asarray(hits, dtype=bool)
+    a, b = h[:-1], h[1:]
+    return {"n00": int(np.sum(~a & ~b)), "n01": int(np.sum(~a & b)),
+            "n10": int(np.sum(a & ~b)), "n11": int(np.sum(a & b))}
+
+
+def christoffersen_independence(hits) -> tuple[float, float, dict]:
+    """Christoffersen (1998) test that VaR breaches are independent over time.
+
+    ``hits`` is the breach indicator in time order (on non-overlapping
+    forecasts). Under the alternative, breaches follow a two-state Markov
+    chain with P(breach | no breach yesterday) = pi01 and P(breach | breach
+    yesterday) = pi11; under H0 both equal pi. With transition counts n_ij,
+
+        LR_ind = -2 [ln L(pi) - ln L(pi01, pi11)] ~ chi2(1),
+
+    where L(pi) = (1-pi)^(n00+n10) pi^(n01+n11) and L(pi01, pi11) =
+    (1-pi01)^n00 pi01^n01 (1-pi11)^n10 pi11^n11. A small p-value means
+    breaches cluster (or alternate). Returns (LR, p-value, counts); NaN if
+    there are fewer than 2 observations or no breaches / no non-breaches.
+    """
+    from scipy.stats import chi2
+
+    c = breach_transitions(hits)
+    n00, n01, n10, n11 = c["n00"], c["n01"], c["n10"], c["n11"]
+    n = n00 + n01 + n10 + n11
+    if n == 0 or n01 + n11 == 0 or n00 + n10 == 0:
+        return float("nan"), float("nan"), c
+    pi = (n01 + n11) / n
+    pi01 = n01 / (n00 + n01) if n00 + n01 else 0.0
+    pi11 = n11 / (n10 + n11) if n10 + n11 else 0.0
+    ll0 = _xlogp(n00 + n10, 1 - pi) + _xlogp(n01 + n11, pi)
+    ll1 = _xlogp(n00, 1 - pi01) + _xlogp(n01, pi01) + _xlogp(n10, 1 - pi11) + _xlogp(n11, pi11)
+    lr = max(-2.0 * (ll0 - ll1), 0.0)
+    return float(lr), float(chi2.sf(lr, df=1)), c
+
+
+def christoffersen_cc(hits, p: float) -> tuple[float, float]:
+    """Christoffersen conditional-coverage test: correct breach rate *and* independence.
+
+    LR_cc = LR_pof (Kupiec, on all observations) + LR_ind ~ chi2(2).
+    Returns (LR_cc, p-value); NaN when the independence test is undefined.
+    """
+    from scipy.stats import chi2
+
+    h = np.asarray(hits, dtype=bool)
+    lr_pof, _ = kupiec_pof(int(h.sum()), h.size, p)
+    lr_ind, _, _ = christoffersen_independence(h)
+    if not np.isfinite(lr_ind):
+        return float("nan"), float("nan")
+    lr = lr_pof + lr_ind
+    return float(lr), float(chi2.sf(lr, df=2))
+
+
 def central_coverage(pits: np.ndarray, levels: np.ndarray) -> np.ndarray:
     """Empirical coverage of central intervals implied by PIT values.
 

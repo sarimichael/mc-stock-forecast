@@ -186,6 +186,98 @@ Safeguard check: no runaway paths. The largest single-forecast CRPS is 1.03 (gbm
 real crashes. The variance cap bound on more than 1% of paths at up to 19% of origins (QCOM and SPY
 garch) and trims the extreme tail there.
 
+## Christoffersen VaR independence test (Stage 2)
+
+The Kupiec test asks only whether the 95% VaR is breached 5% of the time. The Christoffersen (1998)
+tests add **when**: a model can have the right breach rate while its breaches bunch together in
+volatile weeks, which is exactly when a risk limit matters.
+
+- **Independence (LR_ind, χ²(1)):** the breach indicator is treated as a two-state Markov chain.
+  H0 is P(breach | breach last period) = P(breach | no breach last period).
+- **Conditional coverage (LR_cc = LR_pof + LR_ind, χ²(2)):** the breach rate is 5% *and* breaches
+  are independent.
+- **Overlap:** both tests use only non-overlapping origins, the same subsample as the Kupiec test
+  (every origin at 5 days, every 4th at 20, every 12th at 60), in time order. "Last period" is
+  therefore the previous non-overlapping forecast: last week at 5 days, the previous 20- or 60-day
+  block otherwise. Overlapping forecasts would make breaches cluster mechanically.
+- **Code:** `metrics.christoffersen_independence` / `christoffersen_cc`, unit-tested against
+  hand-computed examples. The columns `christ_ind_p`, `christ_cc_p` and `breach_after_breach`
+  are in every backtest summary.
+
+All 11 tickers, zero drift, window 500 (dev: NVDA, AMD, SMH; holdout: the other 8). Each cell is
+the independence p / conditional-coverage p, with **bold** for cc p < 0.05. There are 528 p-values,
+none adjusted for multiple testing.
+
+**h = 5 days** (non-overlapping origins: 1232, 1301, 2254)
+
+| model | NVDA | AMD | SMH | INTC | QCOM | MU | TXN | JPM | KO | XOM | SPY | ind rejects | cc rejects |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| gbm-zero | 0.036 / **0.008** | 0.034 / **0.037** | 0.095 / 0.194 | 0.226 / 0.420 | 0.449 / 0.103 | 0.008 / **0.018** | 0.051 / **0.020** | 0.123 / 0.153 | 0.003 / **0.002** | 0.094 / 0.086 | <0.001 / **0.002** | 5 of 11 | 6 of 11 |
+| gbm_t-zero | 0.027 / **0.031** | 0.006 / **0.012** | 0.056 / 0.091 | 0.408 / 0.688 | 0.574 / 0.745 | 0.012 / **0.019** | 0.070 / **0.044** | 0.012 / **0.040** | 0.004 / **0.004** | 0.054 / 0.103 | 0.005 / **0.015** | 6 of 11 | 7 of 11 |
+| jump-zero | 0.023 / **0.021** | 0.010 / **0.025** | 0.056 / 0.091 | 0.165 / 0.379 | 0.819 / 0.412 | 0.008 / **0.018** | 0.036 / **0.008** | 0.180 / 0.300 | <0.001 / **<0.001** | 0.123 / 0.153 | 0.001 / **0.005** | 6 of 11 | 6 of 11 |
+| garch-zero | 0.146 / 0.348 | 0.518 / 0.467 | 0.895 / 0.706 | 0.901 / 0.818 | 0.501 / 0.771 | 0.995 / 0.685 | 0.491 / 0.141 | 0.465 / 0.619 | 0.007 / **0.027** | 0.156 / 0.353 | 0.932 / 0.870 | 1 of 11 | 1 of 11 |
+| garch_earn-zero | 0.046 / 0.079 | 0.285 / 0.083 | 0.895 / 0.706 | 0.358 / 0.379 | 0.775 / 0.480 | 0.716 / 0.929 | 0.593 / **0.007** | 0.775 / 0.480 | 0.009 / **0.032** | 0.242 / 0.333 | N/A | 2 of 10 | 2 of 10 |
+| fhs-zero | 0.186 / 0.405 | 0.750 / 0.382 | 0.660 / 0.893 | 0.404 / 0.701 | 0.612 / 0.711 | 0.284 / 0.157 | 0.416 / 0.074 | 0.252 / 0.480 | 0.009 / **0.032** | 0.204 / 0.361 | 0.747 / 0.550 | 1 of 11 | 1 of 11 |
+| bootstrap-zero | 0.027 / **0.031** | 0.006 / **0.012** | 0.475 / 0.608 | 0.226 / 0.420 | 0.361 / 0.189 | 0.008 / **0.018** | 0.051 / **0.020** | 0.023 / 0.061 | 0.002 / **<0.001** | 0.081 / 0.063 | <0.001 / **0.002** | 6 of 11 | 6 of 11 |
+| block_bootstrap-zero | 0.046 / 0.079 | 0.002 / **0.009** | 0.284 / 0.358 | 0.373 / 0.667 | 0.537 / 0.766 | 0.009 / **0.019** | 0.180 / 0.300 | 0.202 / 0.359 | 0.004 / **0.010** | 0.085 / 0.199 | 0.012 / **0.040** | 5 of 11 | 4 of 11 |
+
+**h = 20 days** (non-overlapping origins: 308, 325, 563)
+
+| model | NVDA | AMD | SMH | INTC | QCOM | MU | TXN | JPM | KO | XOM | SPY | ind rejects | cc rejects |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| gbm-zero | 0.411 / 0.376 | 0.014 / **0.027** | 0.218 / 0.091 | 0.857 / 0.966 | 0.379 / 0.249 | 0.227 / 0.458 | 0.425 / 0.169 | 0.297 / 0.403 | 0.297 / 0.403 | 0.536 / 0.573 | 0.039 / 0.118 | 2 of 11 | 1 of 11 |
+| gbm_t-zero | 0.492 / 0.548 | 0.014 / **0.027** | 0.218 / 0.091 | 0.952 / 0.907 | 0.337 / 0.332 | 0.170 / 0.383 | 0.473 / 0.103 | 0.297 / 0.403 | 0.297 / 0.403 | 0.625 / 0.747 | 0.078 / 0.193 | 1 of 11 | 1 of 11 |
+| jump-zero | 0.492 / 0.548 | 0.046 / 0.089 | 0.218 / 0.091 | 0.670 / 0.867 | 0.379 / 0.249 | 0.337 / 0.332 | 0.473 / 0.103 | 0.379 / 0.249 | 0.337 / 0.332 | 0.536 / 0.573 | 0.039 / 0.118 | 2 of 11 | 0 of 11 |
+| garch-zero | 0.248 / 0.504 | 0.890 / 0.759 | 0.355 / 0.314 | 0.954 / 0.791 | 0.337 / 0.332 | 0.297 / 0.403 | 0.379 / 0.249 | 0.227 / 0.458 | 0.811 / 0.970 | 0.536 / 0.573 | 0.379 / 0.538 | 0 of 11 | 0 of 11 |
+| garch_earn-zero | 0.317 / 0.420 | 0.748 / 0.892 | 0.355 / 0.314 | 0.952 / 0.907 | 0.337 / 0.332 | 0.297 / 0.403 | 0.425 / 0.169 | 0.261 / 0.447 | 0.717 / 0.889 | 0.452 / 0.397 | N/A | 0 of 10 | 0 of 10 |
+| fhs-zero | 0.195 / 0.431 | 0.819 / 0.841 | 0.395 / 0.455 | 0.952 / 0.907 | 0.261 / 0.447 | 0.297 / 0.403 | 0.337 / 0.332 | 0.227 / 0.458 | 0.906 / 0.975 | 0.536 / 0.573 | 0.717 / 0.889 | 0 of 11 | 0 of 11 |
+| bootstrap-zero | 0.492 / 0.548 | 0.014 / **0.027** | 0.218 / 0.091 | 0.670 / 0.867 | 0.297 / 0.403 | 0.261 / 0.447 | 0.425 / 0.169 | 0.297 / 0.403 | 0.337 / 0.332 | 0.536 / 0.573 | 0.056 / 0.158 | 1 of 11 | 1 of 11 |
+| block_bootstrap-zero | 0.579 / 0.722 | 0.026 / **0.029** | 0.283 / 0.181 | 0.763 / 0.954 | 0.717 / 0.889 | 0.197 / 0.434 | 0.452 / 0.397 | 0.227 / 0.458 | 0.297 / 0.403 | 0.811 / 0.970 | 0.043 / 0.065 | 2 of 11 | 1 of 11 |
+
+**h = 60 days** (non-overlapping origins: 102, 108, 187)
+
+| model | NVDA | AMD | SMH | INTC | QCOM | MU | TXN | JPM | KO | XOM | SPY | ind rejects | cc rejects |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| gbm-zero | 0.313 / 0.581 | 0.396 / 0.627 | 0.776 / 0.268 | 0.052 / 0.078 | 0.677 / 0.472 | 0.200 / 0.433 | 0.016 / **0.013** | 0.677 / 0.472 | 0.677 / 0.472 | 0.891 / 0.060 | 0.577 / 0.695 | 1 of 11 | 1 of 11 |
+| gbm_t-zero | 0.313 / 0.581 | 0.339 / 0.628 | 0.888 / 0.077 | 0.052 / 0.078 | 0.677 / 0.472 | 0.200 / 0.433 | 0.016 / **0.013** | 0.677 / 0.472 | 0.677 / 0.472 | 0.891 / 0.060 | 0.577 / 0.695 | 1 of 11 | 1 of 11 |
+| jump-zero | 0.484 / 0.770 | 0.396 / 0.627 | 0.776 / 0.268 | 0.052 / 0.078 | 0.677 / 0.472 | 0.113 / 0.231 | 0.016 / **0.013** | 0.677 / 0.472 | 0.677 / 0.472 | 0.891 / 0.060 | 0.577 / 0.695 | 1 of 11 | 1 of 11 |
+| garch-zero | 0.322 / 0.487 | 0.434 / 0.731 | 0.888 / 0.077 | 0.052 / 0.078 | 0.577 / 0.695 | 0.200 / 0.433 | 0.052 / 0.078 | 0.783 / 0.222 | 0.783 / 0.222 | 0.677 / 0.472 | 0.677 / 0.472 | 0 of 11 | 0 of 11 |
+| garch_earn-zero | 0.322 / 0.487 | 0.243 / 0.360 | 0.888 / 0.077 | 0.052 / 0.078 | 0.577 / 0.695 | 0.052 / 0.078 | 0.052 / 0.078 | 0.783 / 0.222 | 0.783 / 0.222 | 0.677 / 0.472 | N/A | 0 of 10 | 0 of 10 |
+| fhs-zero | 0.322 / 0.487 | 0.434 / 0.731 | 0.888 / 0.077 | 0.052 / 0.078 | 0.577 / 0.695 | 0.200 / 0.433 | 0.052 / 0.078 | 0.783 / 0.222 | 0.783 / 0.222 | 0.677 / 0.472 | 0.783 / 0.222 | 0 of 11 | 0 of 11 |
+| bootstrap-zero | 0.484 / 0.770 | 0.339 / 0.628 | 0.776 / 0.268 | 0.052 / 0.078 | 0.677 / 0.472 | 0.200 / 0.433 | 0.016 / **0.013** | 0.677 / 0.472 | 0.677 / 0.472 | 0.891 / 0.060 | 0.577 / 0.695 | 1 of 11 | 1 of 11 |
+| block_bootstrap-zero | 0.200 / 0.433 | 0.286 / 0.553 | 0.776 / 0.268 | 0.113 / 0.231 | 0.677 / 0.472 | 0.200 / 0.433 | 0.016 / **0.013** | 0.677 / 0.472 | 0.783 / 0.222 | 0.783 / 0.222 | 0.577 / 0.695 | 1 of 11 | 1 of 11 |
+
+Back-to-back breaches summed over the 11 tickers, against the number expected if breaches were
+independent at each ticker's own rate (Σ (n_ind − 1) · rate²):
+
+| model | 5d observed / expected | 20d observed / expected | 60d observed / expected ⚠ |
+|---|---:|---:|---:|
+| gbm-zero | 69 / 30.1 (2.3×) | 13 / 7.3 (1.8×) | 4 / 1.5 |
+| gbm_t-zero | 78 / 35.0 (2.2×) | 13 / 8.0 (1.6×) | 4 / 1.5 |
+| jump-zero | 75 / 32.3 (2.3×) | 12 / 6.6 (1.8×) | 3 / 1.3 |
+| bootstrap-zero | 71 / 30.8 (2.3×) | 13 / 7.3 (1.8×) | 3 / 1.5 |
+| block_bootstrap-zero | 74 / 36.1 (2.1×) | 16 / 9.3 (1.7×) | 4 / 1.6 |
+| garch-zero | 46 / 36.5 (1.3×) | 10 / 8.6 (1.2×) | 4 / 1.7 |
+| fhs-zero | 46 / 34.8 (1.3×) | 9 / 8.3 (1.1×) | 4 / 1.6 |
+| garch_earn-zero (10 tickers) | 39 / 27.6 (1.4×) | 6 / 6.5 (0.9×) | 4 / 1.3 |
+
+**What it shows:**
+1. **At 5 days, constant-volatility models get the rate right but the timing wrong.** GBM, GBM-t,
+   jump, and both bootstraps fail Kupiec on only 0–3 of 11 tickers. They fail independence on 5–6
+   of 11, with about 2.3× as many back-to-back breaches as independence implies. After one bad
+   week another is likely, and these models don't react. This holds on the holdout as well as the
+   development tickers (MU, TXN, KO and SPY reject for GBM).
+2. **GARCH-type models pass.** garch and fhs reject independence on 1 of 11 tickers (KO, which every
+   model fails) and have 1.3× the independent count. garch_earn rejects independence on 2 of 10
+   (KO, and NVDA marginally at p = 0.046) and conditional coverage on 2 (KO and TXN). Volatility clustering is what removes the breach clustering. It is the
+   strongest evidence so far for GARCH that does not rest on CRPS.
+3. **At 20 and 60 days the tests have little power.** With 308–563 and 102–187 non-overlapping
+   forecasts there are only 6–16 and 3–4 back-to-back breaches in total. Rejections are rare for
+   every model (0–2 of 11), and the 60-day ratios rest on a handful of events (⚠).
+4. **The 60-day VaR is conservative.** Over all 11 tickers it is breached about 3% of the time on
+   non-overlapping origins, against 5%. That matches the holdout finding that 60-day bands are not
+   too narrow outside NVDA, AMD and SMH.
+
 ## Decisions made
 
 - Bootstrap is two model names: `bootstrap` (iid) and `block_bootstrap` (stationary bootstrap of Politis & Romano, geometric block lengths). Default mean block length is round(n^(1/3)) of the fit window (8 for 500 days), set with `--block-size`.

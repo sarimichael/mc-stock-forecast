@@ -227,3 +227,22 @@ def test_log_crps_is_bounded_by_an_exploding_path():
     bad[0] = 1e20
     assert crps_samples(bad, 1.0) > 1e12
     assert crps_samples(np.log(bad), 0.0) < crps_samples(np.log(x), 0.0) + 0.05
+
+
+def test_summarize_reports_christoffersen_on_time_ordered_independent_origins():
+    # 5-day horizon, step 5: every origin is independent. Breaches come in runs.
+    n = 400
+    hits = np.zeros(n, dtype=bool)
+    for s in range(20, n, 40):
+        hits[s:s + 4] = True  # 10% rate, in clusters of 4
+    rec = pd.DataFrame({"model": "m", "horizon": 5, "origin_idx": np.arange(n) * 5, "var_exceeded": hits,
+                        "pit": 0.5, "realized": 1.0, "p5": 0.9, "p25": 0.95, "p75": 1.05, "p95": 1.1,
+                        "crps_log": 0.01})
+    shuffled = rec.sample(frac=1.0, random_state=0)  # input order must not matter
+    s = summarize(shuffled, step=5).iloc[0]
+    assert s["breach_after_breach"] == 3 * 10
+    assert s["christ_ind_p"] < 1e-6 and s["christ_cc_p"] < 1e-6
+    spread = rec.copy()
+    spread["var_exceeded"] = (np.arange(n) % 20) == 0  # 5%, evenly spaced: no clustering
+    s2 = summarize(spread, step=5).iloc[0]
+    assert s2["breach_after_breach"] == 0 and s2["christ_cc_p"] > 0.05
