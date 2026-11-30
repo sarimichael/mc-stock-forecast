@@ -93,9 +93,10 @@ def describe_fit(model) -> str:
 
 
 def format_summary(summary) -> str:
-    cols = ["n", "n_indep", "cov50", "cov90", "var_rate", "kupiec_p", "pit_mean", "pit_sd", "ks_p", "crps"]
-    heads = ["n", "n_ind", "cov50", "cov90", "VaR95", "kupiec_p", "pit_mean", "pit_sd", "ks_p", "CRPS"]
-    target = ["", "", "0.50", "0.90", "0.05", ">0.05", "0.50", "0.289", ">0.05", "lower"]
+    cols = ["n", "n_indep", "cov50", "cov90", "var_rate", "var_rate_indep", "kupiec_p", "pit_mean", "pit_sd",
+            "ks_p", "crps"]
+    heads = ["n", "n_ind", "cov50", "cov90", "VaR95", "VaR95ind", "kupiec_p", "pit_mean", "pit_sd", "ks_p", "CRPS"]
+    target = ["", "", "0.50", "0.90", "0.05", "0.05", ">0.05", "0.50", "0.289", ">0.05", "lower"]
     w = 9
     lw = max(12, int(summary["model"].str.len().max()) + 2)
     lines = []
@@ -140,14 +141,20 @@ def run_backtest_cmd(args: argparse.Namespace) -> dict:
     if len(models) > 1:
         baseline = next(iter(models))
         comparison = backtest.compare_crps(records, step=args.step, baseline=baseline)
-        lines.append(f"CRPS vs {baseline} (non-overlapping origins; negative = better, paired t-test)")
+        lines.append(f"CRPS vs {baseline} (all origins; negative = better; Diebold-Mariano, HAC variance)")
         for _, row in comparison.iterrows():
             lines.append(f"  {row['model']:<20} h={int(row['horizon']):>3}d  {row['diff_pct']:+6.1f}%  "
-                         f"p = {row['p_value']:.3f}  (n = {int(row['n_indep'])})")
+                         f"p = {row['p_value']:.3f}  (n = {int(row['n'])}, HAC lag {int(row['hac_lag'])})")
         lines.append("")
+    flagged = summary.dropna(subset=["nonstationary"]).groupby("model")[["nonstationary", "nonconverged"]].max()
+    for m, row in flagged.iterrows():
+        if row["nonstationary"] > 0 or row["nonconverged"] > 0:
+            lines.append(f"{m}: {row['nonstationary']:.1%} of fits non-stationary (volatility capped), "
+                         f"{row['nonconverged']:.1%} did not converge")
     lines += [
         "cov50/cov90: share of realized prices inside the 25-75 / 5-95 bands. VaR95: share of",
-        "losses beyond the 95% VaR. pit_sd above 0.289 means bands too narrow. CRPS of S_T/S0.",
+        "losses beyond the 95% VaR over all origins; VaR95ind: the same on the non-overlapping",
+        "origins that kupiec_p tests. pit_sd above 0.289 means bands too narrow. CRPS of S_T/S0.",
     ]
 
     outdir = Path(args.outdir)

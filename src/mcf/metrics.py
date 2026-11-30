@@ -90,3 +90,28 @@ def central_coverage(pits: np.ndarray, levels: np.ndarray) -> np.ndarray:
     """
     d = np.abs(np.asarray(pits)[:, None] - 0.5)
     return np.mean(d <= np.asarray(levels)[None, :] / 2 + 1e-12, axis=0)
+
+
+def diebold_mariano(d: np.ndarray, lag: int) -> tuple[float, float]:
+    """Diebold-Mariano test that the mean loss differential ``d`` is zero.
+
+    The variance of the mean uses a Newey-West (Bartlett) HAC estimate with
+    ``lag`` autocovariances, so serially correlated differentials (e.g. from
+    overlapping h-step forecasts) do not inflate the significance. Returns
+    (statistic, two-sided p-value from Student-t with n - 1 df).
+    """
+    from scipy.stats import t as student_t
+
+    d = np.asarray(d, dtype=float)
+    n = d.size
+    if n < 2:
+        return float("nan"), float("nan")
+    u = d - d.mean()
+    lag = int(min(max(lag, 0), n - 1))
+    s = u @ u / n
+    for k in range(1, lag + 1):
+        s += 2.0 * (1.0 - k / (lag + 1.0)) * (u[k:] @ u[:-k]) / n
+    if not s > 0:
+        return float("nan"), float("nan")
+    stat = d.mean() / np.sqrt(s / n)
+    return float(stat), float(2.0 * student_t.sf(abs(stat), df=n - 1))

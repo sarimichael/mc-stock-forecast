@@ -55,22 +55,27 @@ fresh model is fit on the `--window` returns ending at that close (no
 look-ahead), simulated forward, and scored against the realized price at each
 horizon. Every combination of `--model` (default: gbm garch) and `--drift`
 (default: historical) is compared, using the same random draws at every
-origin. With more than one model, a paired CRPS test against the first model
-is printed.
+origin (seeded by origin, so a forecast does not depend on which other origins
+are run). With more than one model, a paired CRPS comparison against the first
+model is printed: a Diebold-Mariano test over all origins with a Newey-West
+(HAC) variance, since overlapping forecasts give autocorrelated differences.
 
 Reported per horizon and model:
 
 | column | meaning | target |
 |---|---|---|
 | cov50, cov90 | share of realized prices inside the 25–75 / 5–95 bands | 0.50, 0.90 |
-| VaR95 | share of losses beyond the 95% VaR | 0.05 |
+| VaR95 | share of losses beyond the 95% VaR, all origins | 0.05 |
+| VaR95ind | the same on the non-overlapping origins kupiec_p tests | 0.05 |
 | kupiec_p | Kupiec test that the VaR rate is 5% | > 0.05 |
 | pit_mean, pit_sd | moments of the PIT values; sd above target = bands too narrow | 0.50, 0.289 |
 | ks_p | KS test that PIT values are uniform | > 0.05 |
 | CRPS | mean CRPS of S_T / S0, the overall score | lower is better |
 
 Overlapping forecasts are correlated, so the tests (kupiec_p, ks_p) use only
-origins at least one horizon apart (`n_ind`). Outputs: records and summary
+origins at least one horizon apart (`n_ind`). For GARCH, the share of
+non-stationary (volatility-capped) and non-converged fits is printed and
+recorded per origin. Outputs: records and summary
 CSVs, a PIT histogram grid and a calibration curve in `outputs/`.
 
 ## Tests

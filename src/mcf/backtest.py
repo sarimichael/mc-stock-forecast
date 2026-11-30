@@ -8,8 +8,9 @@ later date never sees data from that date or beyond.
 
 Forecasts made from origins closer together than the horizon overlap and
 their errors are correlated. Coverage rates use every origin (they stay
-unbiased), but the formal tests (KS on PIT, Kupiec on VaR) use only a
-subsample of origins spaced at least h trading days apart.
+unbiased), but the KS test on PIT and the Kupiec test on VaR use only a
+subsample of origins spaced at least h trading days apart. The paired CRPS
+comparison uses every origin with a HAC (Newey-West) variance instead.
 """
 
 from __future__ import annotations
@@ -43,7 +44,10 @@ def run_backtest(
     ``models`` maps a name to a zero-argument factory returning an unfitted
     simulator. Every model gets the same random stream at a given origin
     (common random numbers), so differences between models are not noise
-    from different draws.
+    from different draws. The stream is seeded by (``seed``, origin index),
+    so an origin's forecast does not depend on which other origins are run.
+    Rows record ``stationary`` / ``converged`` for models that report them
+    (GARCH); they are empty for GBM.
     """
     if window < 2 or step < 1 or n_paths < 1:
         raise ValueError("window must be >= 2, step >= 1, n_paths >= 1")
@@ -70,15 +74,16 @@ def run_backtest(
     if candidates.size == 0:
         raise ValueError("no backtest origins: history too short for this window/horizon/date range")
 
-    seeds = np.random.SeedSequence(seed).spawn(candidates.size)
     rows = []
-    for k, t in enumerate(candidates):
+    for t in candidates:
         r = logret[t - window:t]  # returns ending at or before the close of t
         S0 = values[t]
         h_avail = [h for h in horizons if t + h < n]
         for name, factory in models.items():
             model = factory().fit(r)
-            rng = np.random.default_rng(seeds[k])
+            rng = np.random.default_rng([int(seed), int(t)])
+            flags = {"stationary": getattr(model, "stationary_", None),
+                     "converged": getattr(model, "converged_", None)}
             paths = model.simulate(S0, H, n_paths, rng)
             for h in h_avail:
                 sim = paths[:, h]
@@ -97,6 +102,7 @@ def run_backtest(
                     "crps_rel": metrics.crps_samples(sim / S0, realized / S0),
                     "var": var_loss,
                     "var_exceeded": bool(S0 - realized > var_loss),
+                    **flags,
                 }
                 row.update({f"p{p:g}": v for p, v in zip(PERCENTILES, q)})
                 rows.append(row)
@@ -113,6 +119,14 @@ def independent_subsample(records: pd.DataFrame, step: int) -> pd.DataFrame:
     return pd.concat(parts) if parts else records.iloc[:0]
 
 
+def _flag_share(g: pd.DataFrame, col: str) -> float:
+    """Share of rows where a recorded fit flag is False; NaN if not recorded."""
+    if col not in g:
+        return float("nan")
+    v = g[col].dropna()
+    return float((~v.astype(bool)).mean()) if len(v) else float("nan")
+
+
 def summarize(records: pd.DataFrame, step: int) -> pd.DataFrame:
     """Calibration summary per model and horizon.
 
@@ -120,8 +134,11 @@ def summarize(records: pd.DataFrame, step: int) -> pd.DataFrame:
     tests), cov50 / cov90 (share of realized values inside the 25-75 / 5-95
     bands; targets 0.50 / 0.90), pit_mean / pit_sd (targets 0.5 / 0.289;
     sd above target means bands too narrow), ks_p (KS test of PIT
-    uniformity), var_rate (95% VaR exceedance rate; target 0.05),
-    kupiec_p, crps (mean CRPS of S_T / S0; lower is better).
+    uniformity), var_rate (95% VaR exceedance rate over all origins; target
+    0.05), var_rate_indep (the rate on the subsample the Kupiec test uses),
+    kupiec_p, crps (mean CRPS of S_T / S0; lower is better), and
+    nonstationary / nonconverged (share of fits so flagged; NaN for models
+    that do not report it).
     """
     from scipy.stats import kstest
 
@@ -143,8 +160,11 @@ def summarize(records: pd.DataFrame, step: int) -> pd.DataFrame:
             "pit_sd": float(g["pit"].std(ddof=1)) if len(g) > 1 else float("nan"),
             "ks_p": float(ks_p),
             "var_rate": float(g["var_exceeded"].mean()),
+            "var_rate_indep": float(gi["var_exceeded"].mean()) if len(gi) else float("nan"),
             "kupiec_p": kup_p,
             "crps": float(g["crps_rel"].mean()),
+            "nonstationary": _flag_share(g, "stationary"),
+            "nonconverged": _flag_share(g, "converged"),
         })
     return pd.DataFrame(out).sort_values(["horizon", "model"]).reset_index(drop=True)
 
@@ -152,23 +172,25 @@ def summarize(records: pd.DataFrame, step: int) -> pd.DataFrame:
 def compare_crps(records: pd.DataFrame, step: int, baseline: str) -> pd.DataFrame:
     """Paired CRPS comparison of each model against ``baseline``, per horizon.
 
-    Uses non-overlapping origins only. ``diff_pct`` is the mean CRPS
-    difference relative to the baseline's mean CRPS (negative = better than
-    baseline); ``p_value`` is a two-sided paired t-test of the difference.
+    Uses every origin and a Diebold-Mariano test with a Newey-West variance:
+    with origins ``step`` days apart, h-day forecasts overlap for
+    ceil(h / step) - 1 lags, and the HAC lag adds the usual
+    floor(4 (n / 100)^(2/9)) on top for volatility-regime persistence.
+    ``diff_pct`` is the mean CRPS difference relative to the baseline's mean
+    CRPS (negative = better than baseline); ``p_value`` is two-sided.
     """
-    from scipy.stats import ttest_1samp
-
-    indep = independent_subsample(records, step)
     out = []
-    for h, g in indep.groupby("horizon"):
-        wide = g.pivot(index="origin_idx", columns="model", values="crps_rel").dropna()
+    for h, g in records.groupby("horizon"):
+        wide = g.pivot(index="origin_idx", columns="model", values="crps_rel").dropna().sort_index()
         if baseline not in wide:
             continue
+        n = len(wide)
+        lag = max(1, math.ceil(h / step)) - 1 + int(4 * (n / 100) ** (2 / 9))
         for m in wide.columns:
             if m == baseline:
                 continue
-            d = wide[m] - wide[baseline]
-            p = ttest_1samp(d, 0.0).pvalue if len(d) > 1 else float("nan")
-            out.append({"model": m, "baseline": baseline, "horizon": h, "n_indep": len(d),
+            d = (wide[m] - wide[baseline]).to_numpy()
+            _, p = metrics.diebold_mariano(d, lag)
+            out.append({"model": m, "baseline": baseline, "horizon": h, "n": n, "hac_lag": lag,
                         "diff_pct": float(100 * d.mean() / wide[baseline].mean()), "p_value": float(p)})
-    return pd.DataFrame(out, columns=["model", "baseline", "horizon", "n_indep", "diff_pct", "p_value"])
+    return pd.DataFrame(out, columns=["model", "baseline", "horizon", "n", "hac_lag", "diff_pct", "p_value"])

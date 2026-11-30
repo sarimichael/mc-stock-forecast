@@ -137,5 +137,66 @@ def test_compare_crps(gbm_prices):
     assert c.loc[("narrow", 5), "diff_pct"] > 0
     assert c.loc[("narrow", 5), "p_value"] < 0.001
     assert c.loc[("same", 5), "diff_pct"] == 0.0  # identical model and draws
-    # 20-day comparisons use origins 20 days apart: about a quarter as many
-    assert c.loc[("narrow", 20), "n_indep"] == pytest.approx(c.loc[("narrow", 5), "n_indep"] / 4, abs=2)
+    # every origin is used; the HAC lag grows with the overlap ceil(h / step) - 1
+    assert c.loc[("narrow", 20), "n"] == pytest.approx(c.loc[("narrow", 5), "n"], abs=4)
+    assert c.loc[("narrow", 20), "hac_lag"] == c.loc[("narrow", 5), "hac_lag"] + 3
+
+
+def test_diebold_mariano_size_with_overlapping_differentials():
+    # h=20 forecasts every 5 days: loss differentials are MA(3) under the null
+    from scipy.stats import ttest_1samp
+
+    from mcf.metrics import diebold_mariano
+
+    rng = np.random.default_rng(0)
+    n, q, sims = 400, 3, 1000
+    lag = q + int(4 * (n / 100) ** (2 / 9))
+    dm = tt = 0
+    for _ in range(sims):
+        e = rng.standard_normal(n + q)
+        d = np.convolve(e, np.ones(q + 1), mode="valid")  # mean zero, autocorrelated
+        dm += diebold_mariano(d, lag)[1] < 0.05
+        tt += ttest_1samp(d, 0.0).pvalue < 0.05
+    assert dm / sims < 0.09  # near the nominal 5%
+    assert tt / sims > 0.25  # the naive t-test badly over-rejects
+
+
+def test_diebold_mariano_detects_a_real_difference():
+    from mcf.metrics import diebold_mariano
+
+    d = np.random.default_rng(1).standard_normal(500) + 0.3
+    stat, p = diebold_mariano(d, 5)
+    assert stat > 0 and p < 1e-6
+    assert np.isnan(diebold_mariano(np.zeros(10), 2)[1])  # zero variance
+
+
+def test_records_fit_flags(prices):
+    from mcf.simulators import GARCH
+
+    rec = run_backtest(prices, {"gbm": GBM, "garch": GARCH}, horizons=(5,), window=200, step=50, n_paths=50)
+    g = rec[rec.model == "garch"]
+    assert g["stationary"].map(type).eq(bool).all() and g["converged"].map(type).eq(bool).all()
+    assert rec.loc[rec.model == "gbm", "stationary"].isna().all()
+    s = summarize(rec, step=50).set_index("model")
+    assert 0.0 <= s.loc["garch", "nonstationary"] <= 1.0
+    assert np.isnan(s.loc["gbm", "nonstationary"])
+
+
+def test_origin_forecast_does_not_depend_on_other_origins(prices):
+    kw = dict(models={"gbm": GBM}, horizons=(5,), window=200, step=5, n_paths=100, seed=3)
+    a = run_backtest(prices, **kw)
+    b = run_backtest(prices, start=prices.index[215], **kw)  # shares the 5-day grid with a
+    m = a.merge(b, on="origin_idx", suffixes=("_a", "_b"))
+    assert len(m) > 10
+    np.testing.assert_array_equal(m["pit_a"], m["pit_b"])
+    np.testing.assert_array_equal(m["p50_a"], m["p50_b"])
+
+
+def test_var_rate_shown_next_to_kupiec_is_the_tested_one(prices):
+    from mcf.metrics import kupiec_pof
+
+    rec = run_backtest(prices, {"gbm": GBM}, horizons=(20,), window=200, step=5, n_paths=200)
+    s = summarize(rec, step=5).iloc[0]
+    gi = independent_subsample(rec, step=5)
+    assert s["var_rate_indep"] == pytest.approx(gi["var_exceeded"].mean())
+    assert s["kupiec_p"] == pytest.approx(kupiec_pof(int(gi["var_exceeded"].sum()), len(gi), 0.05)[1])
