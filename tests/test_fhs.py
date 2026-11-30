@@ -82,6 +82,6 @@ def test_shares_random_numbers_with_garch(returns):
 
 
 def test_cap_rule_and_registry(fitted):
-    assert fitted.stationary_ and not fitted.capped_
+    assert fitted.stationary_ and np.isfinite(fitted.max_var_)
     m = make_simulator("fhs", drift="zero", asymmetric=True)
     assert isinstance(m, FHS) and m.asymmetric

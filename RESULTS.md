@@ -24,9 +24,16 @@ earnings-window subgroups (94–98), and the "no earnings" 60-day subgroups (5�
 - "Best model" at a horizon is the variant with the lowest CRPS relative to GBM-historical, averaged with equal weight over NVDA, AMD and SMH (window 500, all origins). CRPS is the proper scoring rule for the whole distribution. Coverage and VaR rates are reported next to it as calibration checks.
 - Low-sample flag: any row resting on fewer than 150 non-overlapping origins is marked "⚠".
 
+### Follow-up: cap fix, garch_earn, defaults, implied vol, README
+
+- Variance cap (Part 1): "current conditional variance" means the one-step-ahead GARCH variance at the origin (σ²_{T+1|T}). The cap is 25 × max(sample variance, σ²_{T+1|T}) for every GARCH and FHS fit, stationary or not, so it never binds on day one. This replaces the "non-stationary fits only" rule, which let AMD 2016–17 explode.
+- The AMD regression test uses a committed fixture, `tests/data/amd_returns_2013_2017.csv`: 1,000 real AMD daily log returns from Yahoo, 2013-08-19 to 2017-08-07, which contain the +52% day. It replays the backtest's exact draws for the two worst origins (fhs, window 500, 2016-08-23; garch, window 1000, 2017-08-07). The pass condition is max S_60/S0 < 100 and 99th percentile < 5. Before the fix these were 1.6·10²⁰ and 2.5·10¹¹; after it, 64 and 39.
+- CRPS is now scored on log(S_T/S0) everywhere (records column `crps_log`; the old `crps_rel` on S_T/S0 is gone), and the median over origins is reported next to the mean. A simulated price that underflows to 0 is floored at the smallest positive float before the log. Numbers from the first study (S_T/S0 scale) are not comparable with the new ones.
+
+
 ## What failed
 
-1. **GARCH-family forecasts explode on AMD 2016–17 (stationary fits are not capped).** Fit windows
+1. **[Fixed in the follow-up: every fit is now capped; see Decisions made. The tables below predate the fix.] GARCH-family forecasts explode on AMD 2016–17 (stationary fits are not capped).** Fit windows
    containing AMD's +52% day (2016-04-22) come out *stationary* (e.g. 2016-08-23: persistence 0.963,
    α = 0.46, ν = 3.6), so the volatility cap, which since the earlier review in this session only applies to
    non-stationary fits, does not apply. Repeatedly drawing that +10σ shock multiplies the next-day

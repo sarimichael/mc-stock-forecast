@@ -129,7 +129,7 @@ def describe_fit(model) -> str:
     if isinstance(model, GARCH):
         nu = f", nu {model.nu_:.1f}" if model.dist == "t" else ""
         conv = "" if model.converged_ else "  [optimizer did not converge]"
-        cap = "  [non-stationary fit: volatility capped]" if model.capped_ else ""
+        cap = "  [non-stationary fit]" if not model.stationary_ else ""
         text = (f"next-day vol {model.annual_volatility:.1%}/yr, long-run vol "
                 f"{model.long_run_annual_volatility:.1%}/yr, persistence {model.persistence:.3f}{nu}{conv}{cap}")
         if isinstance(model, FHS):
@@ -171,9 +171,10 @@ def _drift_caveat(model) -> str:
 
 def format_summary(summary) -> str:
     cols = ["n", "n_indep", "cov50", "cov90", "var_rate", "var_rate_indep", "kupiec_p", "pit_mean", "pit_sd",
-            "ks_p", "crps"]
-    heads = ["n", "n_ind", "cov50", "cov90", "VaR95", "VaR95ind", "kupiec_p", "pit_mean", "pit_sd", "ks_p", "CRPS"]
-    target = ["", "", "0.50", "0.90", "0.05", "0.05", "(p)", "0.50", "0.289", "(p)", "lower"]
+            "ks_p", "crps", "crps_median"]
+    heads = ["n", "n_ind", "cov50", "cov90", "VaR95", "VaR95ind", "kupiec_p", "pit_mean", "pit_sd", "ks_p", "CRPS",
+             "CRPSmed"]
+    target = ["", "", "0.50", "0.90", "0.05", "0.05", "(p)", "0.50", "0.289", "(p)", "lower", "lower"]
     w = 9
     lw = max(12, int(summary["model"].str.len().max()) + 2)
     lines = []
@@ -185,7 +186,7 @@ def format_summary(summary) -> str:
                 v = row[c]
                 if c in ("n", "n_indep"):
                     cells.append(f"{int(v):>{w}}")
-                elif c == "crps":
+                elif c in ("crps", "crps_median"):
                     cells.append(f"{v:>{w}.4f}")
                 else:
                     cells.append(f"{v:>{w}.3f}")
@@ -227,12 +228,12 @@ def run_backtest_cmd(args: argparse.Namespace) -> dict:
     flagged = summary.dropna(subset=["nonstationary"]).groupby("model")[["nonstationary", "nonconverged"]].max()
     for m, row in flagged.iterrows():
         if row["nonstationary"] > 0 or row["nonconverged"] > 0:
-            lines.append(f"{m}: {row['nonstationary']:.1%} of fits non-stationary (volatility capped), "
+            lines.append(f"{m}: {row['nonstationary']:.1%} of fits non-stationary, "
                          f"{row['nonconverged']:.1%} did not converge")
     lines += [
         "cov50/cov90: share of realized prices inside the 25-75 / 5-95 bands. VaR95: share of",
         "losses beyond the 95% VaR over all origins; VaR95ind: the same on the non-overlapping",
-        "origins that kupiec_p tests. pit_sd above 0.289 means bands too narrow. CRPS of S_T/S0.",
+        "origins that kupiec_p tests. pit_sd above 0.289 means bands too narrow. CRPS (mean, median) of log(S_T/S0).",
         f"kupiec_p / ks_p: a small p is evidence of miscalibration; p > 0.05 is only a failure to",
         f"reject (power is low with few non-overlapping origins), not evidence of calibration.",
         f"{n_tests} p-values are shown, none adjusted for multiple testing.",
@@ -358,11 +359,13 @@ def run_study(args: argparse.Namespace) -> dict:
     cols = [("model", "model", "str"), ("n_indep", "n_ind", "int"), ("flag", "", "str"),
             ("cov50", "cov50", "rate"), ("cov90", "cov90", "rate"), ("var_rate", "VaR95", "rate"),
             ("kupiec_p", "kupiec_p", "p"), ("pit_mean", "pit_mean", "rate"), ("pit_sd", "pit_sd", "rate"),
-            ("ks_p", "ks_p", "p"), ("crps", "CRPS", "crps"), ("diff_pct", f"vs {baseline}", "pct"),
+            ("ks_p", "ks_p", "p"), ("crps", "CRPS", "crps"), ("crps_median", "CRPS med", "crps"),
+            ("diff_pct", f"vs {baseline}", "pct"),
             ("p_value", "DM p", "p")]
     out += [f"## 1. Main results (window {main_w}, all origins)", "",
             "Targets: cov50 0.50, cov90 0.90, VaR95 0.05, pit_mean 0.50, pit_sd 0.289. `vs` is the mean CRPS "
-            f"difference against {baseline} (negative = better); DM p is the Diebold-Mariano HAC p-value.", ""]
+            f"difference against {baseline} (negative = better); DM p is the Diebold-Mariano HAC p-value. "
+            "CRPS is scored on log(S_T / S0); CRPS med is the median over origins.", ""]
     for t in tickers:
         for h in sorted(main["horizon"].unique()):
             g = main[(main["ticker"] == t) & (main["horizon"] == h)].sort_values("crps")
@@ -400,7 +403,7 @@ def run_study(args: argparse.Namespace) -> dict:
         sp.insert(0, "ticker", t)
         splits.append(sp)
         wide = sp.pivot_table(index=["model", "horizon"], columns="earnings",
-                              values=["n_indep", "cov90", "var_rate", "crps"]).reset_index()
+                              values=["n_indep", "cov90", "var_rate", "crps", "crps_median"]).reset_index()
         wide.columns = [a if not b and b is not False else f"{a}_{'yes' if b else 'no'}" for a, b in wide.columns]
         wide["flag"] = [("⚠" if min(a, b) < backtest.LOW_N_INDEP else "")
                         for a, b in zip(wide["n_indep_yes"], wide["n_indep_no"])]
@@ -410,7 +413,8 @@ def run_study(args: argparse.Namespace) -> dict:
                 ("model", "model", "str"), ("n_indep_yes", "n_ind earn", "int"), ("n_indep_no", "n_ind no", "int"),
                 ("flag", "", "str"), ("cov90_yes", "cov90 earn", "rate"), ("cov90_no", "cov90 no", "rate"),
                 ("var_rate_yes", "VaR95 earn", "rate"), ("var_rate_no", "VaR95 no", "rate"),
-                ("crps_yes", "CRPS earn", "crps"), ("crps_no", "CRPS no", "crps")]), ""]
+                ("crps_yes", "CRPS earn", "crps"), ("crps_no", "CRPS no", "crps"),
+                ("crps_median_yes", "CRPSmed earn", "crps"), ("crps_median_no", "CRPSmed no", "crps")]), ""]
     if splits:
         pd.concat(splits, ignore_index=True).to_csv(outdir / "earnings_split.csv", index=False)
 
@@ -426,7 +430,8 @@ def run_study(args: argparse.Namespace) -> dict:
             sens.insert(0, "ticker", t)
             sens_all.append(sens)
             first = recs[windows[-1]]["origin"].min()
-            for metric, kind, title in (("crps", "crps", "CRPS"), ("cov90", "rate", "cov90"),
+            for metric, kind, title in (("crps", "crps", "CRPS"), ("crps_median", "crps", "median CRPS"),
+                                        ("cov90", "rate", "cov90"),
                                         ("var_rate", "rate", "VaR95 rate")):
                 wide = sens.pivot_table(index="model", columns=["horizon", "window"], values=metric)
                 n_ind = sens.groupby("horizon")["n_indep"].min()
@@ -452,11 +457,12 @@ def run_study(args: argparse.Namespace) -> dict:
         cap = pd.concat(caps, ignore_index=True)
         cap.to_csv(outdir / "cap_summary.csv", index=False)
         out += ["## 5. GARCH volatility cap", "",
-                "Per forecast origin: share of fits with the cap active (non-stationary, persistence >= 0.999), "
-                "mean share of simulated paths on which it bound, and share of origins where it bound on more "
-                "than 1% of paths.", "", markdown_table(cap, [
+                "The cap (variance <= 25 x max(sample variance, conditional variance at the origin)) applies to "
+                "every fit. Per forecast origin: share of non-stationary fits (persistence >= 0.999), mean share "
+                "of simulated paths on which the cap bound, and share of origins where it bound on more than 1% "
+                "of paths.", "", markdown_table(cap, [
                     ("ticker", "ticker", "str"), ("window", "window", "int"), ("model", "model", "str"),
-                    ("origins", "origins", "int"), ("capped_fits", "capped fits", "rate"),
+                    ("origins", "origins", "int"), ("nonstationary_fits", "non-stationary fits", "rate"),
                     ("paths_hit", "paths hit", "rate"), ("origins_gt1pct", "origins >1% hit", "rate")]), ""]
 
     (outdir / "tables.md").write_text("\n".join(out))

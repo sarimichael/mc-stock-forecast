@@ -312,16 +312,17 @@ class GARCH(Simulator):
     The -sigma2/2 correction is exact for normal shocks and a close
     approximation for Student-t at daily volatility levels.
 
-    Safeguard: a window containing an extreme day can put the fit on the
-    stationarity boundary (persistence ~ 1) with very heavy tails, and the
-    simulated variance can then explode on a few paths (seen on AMD in 2016,
-    persistence 1.000, nu ~ 3.4). For such non-stationary fits only
-    (persistence >= 0.999, recorded as ``stationary_ = False``), simulated
-    daily volatility is capped at ``max_vol_multiple`` times the window's
-    sample volatility. Stationary fits are never capped: their variance
-    mean-reverts, and a cap there would cut the tails exactly after crash
-    days (NVDA 2020-03-16: the 60-day 1% quantile moved by 0.47 log points).
-    ``capped_`` records whether the cap is active for this fit.
+    Safeguard: simulated variance is capped, for every fit, at
+    ``max_vol_multiple``^2 x max(sample variance of the window, conditional
+    variance for the day after the origin). Without it, heavy-tailed fits
+    explode on a few paths, stationary or not: the AMD window around its
+    +52% day (2016-04-22) fits at persistence 0.96 with alpha 0.46, and
+    each redraw of that shock multiplies the variance by ~50 (paths reached
+    1e20 x S0). Scaling the cap by the current conditional variance keeps
+    the full post-crash starting volatility (the cap never binds on day
+    one), so the cap only stops runaway paths. ``stationary_`` records
+    whether persistence is below 0.999; ``cap_path_share_`` (after
+    ``simulate``) the share of paths on which the cap bound.
     """
 
     def __init__(
@@ -377,15 +378,12 @@ class GARCH(Simulator):
         self.nu_ = float(params["nu"]) if self.dist == "t" else float("inf")
         self.converged_ = res.convergence_flag == 0
         self.stationary_ = self.persistence < 0.999
-        self.capped_ = not self.stationary_
-        self.max_var_ = (self.max_vol_multiple * self.sample_sigma_) ** 2 if self.capped_ else float("inf")
 
         self.std_resid_ = np.asarray(x / np.asarray(res.conditional_volatility), dtype=float)
         last_var = float(res.conditional_volatility[-1]) ** 2 / s2
         last_eps = float(x[-1]) / self._SCALE
-        raw_next = self._next_var(last_eps, last_var)
-        self.start_capped_ = bool(raw_next > self.max_var_)
-        self.sigma2_next_ = min(raw_next, self.max_var_)
+        self.sigma2_next_ = self._next_var(last_eps, last_var)
+        self.max_var_ = self.max_vol_multiple**2 * max(self.sample_sigma_**2, self.sigma2_next_)
         if self.drift == "risk_free":
             self.mu_ = self.risk_free_rate / self.periods_per_year
         elif self.drift == "zero":
@@ -445,7 +443,7 @@ class GARCH(Simulator):
         out = np.empty((n, H + 1))
         out[:, 0] = S0
         sigma2 = np.full(n, self.sigma2_next_)
-        hit = np.full(n, self.start_capped_)
+        hit = np.zeros(n, dtype=bool)
         cum = np.zeros(n)
         for t in range(H):
             eps = np.sqrt(sigma2) * z[:, t]

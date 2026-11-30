@@ -57,6 +57,7 @@ def run_backtest(
     H = horizons[-1]
 
     values = prices.to_numpy(dtype=float)
+    tiny = np.finfo(float).tiny  # a simulated price that underflowed to 0 scores as log(tiny)
     dates = prices.index
     logret = np.diff(np.log(values))  # logret[j] is the return ending at price j + 1
     n = values.size
@@ -83,8 +84,7 @@ def run_backtest(
             model = factory().fit(r)
             rng = np.random.default_rng([int(seed), int(t)])
             flags = {"stationary": getattr(model, "stationary_", None),
-                     "converged": getattr(model, "converged_", None),
-                     "capped": getattr(model, "capped_", None)}
+                     "converged": getattr(model, "converged_", None)}
             paths = model.simulate(S0, H, n_paths, rng)
             flags["cap_path_share"] = getattr(model, "cap_path_share_", None)
             for h in h_avail:
@@ -101,7 +101,7 @@ def run_backtest(
                     "S0": S0,
                     "realized": realized,
                     "pit": metrics.pit(sim, realized),
-                    "crps_rel": metrics.crps_samples(sim / S0, realized / S0),
+                    "crps_log": metrics.crps_samples(np.log(np.maximum(sim, tiny) / S0), np.log(realized / S0)),
                     "var": var_loss,
                     "var_exceeded": bool(S0 - realized > var_loss),
                     **flags,
@@ -138,7 +138,8 @@ def summarize(records: pd.DataFrame, step: int) -> pd.DataFrame:
     sd above target means bands too narrow), ks_p (KS test of PIT
     uniformity), var_rate (95% VaR exceedance rate over all origins; target
     0.05), var_rate_indep (the rate on the subsample the Kupiec test uses),
-    kupiec_p, crps (mean CRPS of S_T / S0; lower is better), and
+    kupiec_p, crps / crps_median (mean / median CRPS of log(S_T / S0);
+    lower is better), and
     nonstationary / nonconverged (share of fits so flagged; NaN for models
     that do not report it).
     """
@@ -164,7 +165,8 @@ def summarize(records: pd.DataFrame, step: int) -> pd.DataFrame:
             "var_rate": float(g["var_exceeded"].mean()),
             "var_rate_indep": float(gi["var_exceeded"].mean()) if len(gi) else float("nan"),
             "kupiec_p": kup_p,
-            "crps": float(g["crps_rel"].mean()),
+            "crps": float(g["crps_log"].mean()),
+            "crps_median": float(g["crps_log"].median()),
             "nonstationary": _flag_share(g, "stationary"),
             "nonconverged": _flag_share(g, "converged"),
         })
@@ -172,7 +174,7 @@ def summarize(records: pd.DataFrame, step: int) -> pd.DataFrame:
 
 
 def compare_crps(records: pd.DataFrame, step: int, baseline: str) -> pd.DataFrame:
-    """Paired CRPS comparison of each model against ``baseline``, per horizon.
+    """Paired CRPS comparison (CRPS of log(S_T / S0)) of each model against ``baseline``, per horizon.
 
     Uses every origin and a Diebold-Mariano test with a Newey-West variance:
     with origins ``step`` days apart, h-day forecasts overlap for
@@ -183,7 +185,7 @@ def compare_crps(records: pd.DataFrame, step: int, baseline: str) -> pd.DataFram
     """
     out = []
     for h, g in records.groupby("horizon"):
-        wide = g.pivot(index="origin_idx", columns="model", values="crps_rel").dropna().sort_index()
+        wide = g.pivot(index="origin_idx", columns="model", values="crps_log").dropna().sort_index()
         if baseline not in wide:
             continue
         n = len(wide)
@@ -245,7 +247,8 @@ def split_summary(records: pd.DataFrame, step: int, col: str = "earnings") -> pd
             "model": model, "horizon": h, col: bool(flag), "n": len(g), "n_indep": len(gi),
             "cov90": float(((g["realized"] >= g["p5"]) & (g["realized"] <= g["p95"])).mean()),
             "var_rate": float(g["var_exceeded"].mean()),
-            "crps": float(g["crps_rel"].mean()),
+            "crps": float(g["crps_log"].mean()),
+            "crps_median": float(g["crps_log"].median()),
             "low_n": len(gi) < LOW_N_INDEP,
         })
     return pd.DataFrame(out)
@@ -278,21 +281,21 @@ def window_sensitivity(records_by_window: Mapping[int, pd.DataFrame], step: int)
 def cap_summary(records: pd.DataFrame) -> pd.DataFrame:
     """How often the GARCH volatility cap binds, per model (GARCH-family rows only).
 
-    Per forecast origin (one fit each): ``capped_fits`` is the share of
-    fits where the cap is active (non-stationary), ``paths_hit`` the mean
-    share of simulated paths on which it bound at least once, and
+    Per forecast origin (one fit each): ``nonstationary_fits`` is the share
+    of fits with persistence >= 0.999, ``paths_hit`` the mean share of
+    simulated paths on which the cap bound at least once, and
     ``origins_gt1pct`` the share of origins where it bound on more than 1%
     of paths.
     """
-    if "capped" not in records:
+    if "cap_path_share" not in records:
         return pd.DataFrame()
-    rec = records[records["capped"].notna()]
+    rec = records[records["cap_path_share"].notna()]
     out = []
     for model, g in rec.groupby("model", sort=True):
         per_origin = g.drop_duplicates("origin_idx")
         share = per_origin["cap_path_share"].astype(float)
         out.append({"model": model, "origins": len(per_origin),
-                    "capped_fits": float(per_origin["capped"].astype(bool).mean()),
+                    "nonstationary_fits": float((~per_origin["stationary"].astype(bool)).mean()),
                     "paths_hit": float(share.mean()),
                     "origins_gt1pct": float((share > 0.01).mean())})
     return pd.DataFrame(out)

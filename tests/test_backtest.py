@@ -200,3 +200,30 @@ def test_var_rate_shown_next_to_kupiec_is_the_tested_one(prices):
     gi = independent_subsample(rec, step=5)
     assert s["var_rate_indep"] == pytest.approx(gi["var_exceeded"].mean())
     assert s["kupiec_p"] == pytest.approx(kupiec_pof(int(gi["var_exceeded"].sum()), len(gi), 0.05)[1])
+
+
+def test_crps_is_scored_on_log_returns_with_median(prices):
+    from mcf.metrics import crps_samples
+
+    rec = run_backtest(prices, {"gbm": GBM}, horizons=(5,), window=200, step=50, n_paths=300, seed=2)
+    row = rec.iloc[0]
+    t = int(row["origin_idx"])
+    paths = GBM().fit(np.diff(np.log(prices.to_numpy()))[t - 200:t]).simulate(
+        row["S0"], 5, 300, np.random.default_rng([2, t]))
+    expect = crps_samples(np.log(paths[:, 5] / row["S0"]), np.log(row["realized"] / row["S0"]))
+    assert row["crps_log"] == pytest.approx(expect)
+    s = summarize(rec, step=50).iloc[0]
+    assert s["crps"] == pytest.approx(rec["crps_log"].mean())
+    assert s["crps_median"] == pytest.approx(rec["crps_log"].median())
+
+
+def test_log_crps_is_bounded_by_an_exploding_path():
+    # one absurd path dominates CRPS on S_T/S0 but barely moves CRPS on log(S_T/S0)
+    from mcf.metrics import crps_samples
+
+    rng = np.random.default_rng(0)
+    x = np.exp(0.1 * rng.standard_normal(2000))
+    bad = x.copy()
+    bad[0] = 1e20
+    assert crps_samples(bad, 1.0) > 1e12
+    assert crps_samples(np.log(bad), 0.0) < crps_samples(np.log(x), 0.0) + 0.05

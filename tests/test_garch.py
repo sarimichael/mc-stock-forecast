@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 from scipy.stats import kurtosis
@@ -105,10 +107,9 @@ def _set_params(m, omega, alpha, beta, nu, gamma=0.0, last_var=None, last_eps=0.
     """Overwrite a fitted model's parameters and recompute the derived state."""
     m.omega_, m.alpha_, m.beta_, m.nu_, m.gamma_ = omega, alpha, beta, nu, gamma
     m.stationary_ = m.persistence < 0.999
-    m.capped_ = not m.stationary_
-    m.max_var_ = (m.max_vol_multiple * m.sample_sigma_) ** 2 if m.capped_ else float("inf")
     last_var = m.sample_sigma_**2 if last_var is None else last_var
-    m.sigma2_next_ = min(m._next_var(last_eps, last_var), m.max_var_)
+    m.sigma2_next_ = m._next_var(last_eps, last_var)
+    m.max_var_ = m.max_vol_multiple**2 * max(m.sample_sigma_**2, m.sigma2_next_)
     return m
 
 
@@ -122,34 +123,60 @@ def _uncapped(m, *args):
 
 
 def test_variance_cap_binds_on_boundary_fit():
-    # persistence 1.0 with nu ~ 3.4 (as for AMD in 2016): variance can explode on some paths
+    # persistence 1.0 with nu ~ 3.4: variance can explode on some paths
     r = np.random.default_rng(7).standard_normal(500) * 0.02
     m = _set_params(GARCH().fit(r), omega=1e-6, alpha=0.2, beta=0.8, nu=3.4)
-    assert not m.stationary_ and m.capped_ and np.isfinite(m.max_var_)
+    assert not m.stationary_ and np.isfinite(m.max_var_)
     capped = m.simulate(4.0, 60, 20_000, np.random.default_rng(8))
+    assert m.cap_path_share_ > 0
     free = _uncapped(m, 4.0, 60, 20_000, np.random.default_rng(8))
     assert not np.array_equal(capped, free)  # the cap is actually exercised
     lc = np.log(capped[:, -1] / 4.0)
     assert np.all(np.isfinite(capped))
     assert lc.std() < np.log(free[:, -1] / 4.0).std()
-    assert np.abs(np.diff(np.log(capped), axis=1)).max() < 60 * m.max_vol_multiple * m.sample_sigma_
+    assert np.abs(np.diff(np.log(capped), axis=1)).max() < 60 * np.sqrt(m.max_var_)
 
 
-def test_cap_does_not_truncate_stationary_fit_after_crash():
-    # stationary GJR fit, last day -20%: the forecast must keep its full post-crash tail
+def test_cap_applies_to_every_fit_and_scales_with_current_variance(fitted):
+    assert fitted.stationary_
+    k2 = fitted.max_vol_multiple**2
+    assert fitted.max_var_ == pytest.approx(k2 * max(fitted.sample_sigma_**2, fitted.sigma2_next_))
+
+
+def test_cap_keeps_post_crash_starting_volatility():
+    # stationary GJR fit, last day -20%: day-one volatility is not truncated, and the tail is kept
     r = garch_returns(n=1500, omega=2e-6, alpha=0.04, gamma=0.12, beta=0.85, nu=6.0, seed=0)
     r[-1] = -0.20
     m = GARCH(asymmetric=True).fit(r)
-    assert m.stationary_ and not m.capped_
-    assert m.sigma2_next_ > (m.max_vol_multiple * m.sample_sigma_) ** 2  # the old cap would have bound
+    assert m.sigma2_next_ > (m.max_vol_multiple * m.sample_sigma_) ** 2  # a sample-vol-only cap would bind
+    assert m.max_var_ == pytest.approx(m.max_vol_multiple**2 * m.sigma2_next_)
     a = m.simulate(100.0, 20, 5000, np.random.default_rng(2))
     b = _uncapped(m, 100.0, 20, 5000, np.random.default_rng(2))
-    np.testing.assert_array_equal(a, b)
+    np.testing.assert_array_equal(a[:, 1], b[:, 1])  # first step identical
+    qa, qb = np.quantile(np.log(a[:, -1] / 100), 0.01), np.quantile(np.log(b[:, -1] / 100), 0.01)
+    assert qa == pytest.approx(qb, abs=0.02)
 
 
-def test_cap_does_not_bind_in_normal_conditions(fitted):
-    assert fitted.stationary_ and not fitted.capped_
-    assert fitted.max_var_ == float("inf")
+AMD = Path(__file__).parent / "data" / "amd_returns_2013_2017.csv"
+
+
+@pytest.mark.parametrize("model,origin,window,seed_idx", [
+    ("fhs", "2016-08-23", 500, 9190),     # paths reached 1.6e20 x S0 before the fix
+    ("garch", "2017-08-07", 1000, 9430),  # paths reached 2.5e11 x S0 before the fix
+])
+def test_amd_2016_window_no_longer_explodes(model, origin, window, seed_idx):
+    import pandas as pd
+
+    from mcf.simulators import make_simulator
+
+    r = pd.read_csv(AMD, parse_dates=["date"]).set_index("date")["log_return"].loc[:origin].iloc[-window:]
+    assert len(r) == window and r.max() > 0.4  # the window contains AMD's +52% day (2016-04-22)
+    m = make_simulator(model).fit(r.to_numpy())
+    assert m.stationary_  # a stationary fit: the old rule left it uncapped
+    S = m.simulate(1.0, 60, 2000, np.random.default_rng([42, seed_idx]))[:, -1]  # the backtest's draws
+    assert np.all(np.isfinite(S))
+    assert S.max() < 100  # no exploding paths
+    assert np.quantile(S, 0.99) < 5
 
 
 def test_rejects_nan_cap():

@@ -137,10 +137,9 @@ def test_cap_path_share_recorded():
     r = np.random.default_rng(7).standard_normal(500) * 0.02
     m = GARCH().fit(r)
     m.simulate(1.0, 20, 500, np.random.default_rng(0))
-    assert m.cap_path_share_ == 0.0  # stationary: never capped
+    assert m.cap_path_share_ == 0.0  # ordinary stationary fit: the cap never binds
     m.omega_, m.alpha_, m.beta_, m.nu_ = 1e-6, 0.2, 0.8, 3.4
-    m.stationary_, m.capped_ = False, True
-    m.max_var_ = (m.max_vol_multiple * m.sample_sigma_) ** 2
+    m.stationary_ = False
     m.simulate(1.0, 60, 5000, np.random.default_rng(1))
     assert 0 < m.cap_path_share_ < 1
 
@@ -150,13 +149,13 @@ def test_cap_summary_counts_per_origin():
         "model": ["garch"] * 6 + ["gbm"] * 2,
         "origin_idx": [1, 1, 2, 2, 3, 3, 1, 2],
         "horizon": [5, 20] * 4,
-        "capped": [True, True, False, False, True, True, None, None],
+        "stationary": [False, False, True, True, False, False, None, None],
         "cap_path_share": [0.02, 0.02, 0.0, 0.0, 0.005, 0.005, None, None],
     })
     s = cap_summary(rec).set_index("model")
     assert list(s.index) == ["garch"]
     assert s.loc["garch", "origins"] == 3
-    assert s.loc["garch", "capped_fits"] == pytest.approx(2 / 3)
+    assert s.loc["garch", "nonstationary_fits"] == pytest.approx(2 / 3)
     assert s.loc["garch", "paths_hit"] == pytest.approx(0.025 / 3)
     assert s.loc["garch", "origins_gt1pct"] == pytest.approx(1 / 3)
 
@@ -164,5 +163,5 @@ def test_cap_summary_counts_per_origin():
 def test_backtest_records_cap_columns(prices):
     rec = run_backtest(prices, {"garch": GARCH, "gbm": GBM}, horizons=(5,), window=200, step=100, n_paths=50)
     g = rec[rec.model == "garch"]
-    assert g["capped"].notna().all() and g["cap_path_share"].between(0, 1).all()
+    assert g["stationary"].notna().all() and g["cap_path_share"].between(0, 1).all()
     assert rec.loc[rec.model == "gbm", "cap_path_share"].isna().all()

@@ -46,11 +46,12 @@ cache), `--no-plots`.
 - **garch**: GARCH(1,1) with Student-t shocks (`--dist normal` for Gaussian,
   `--asymmetric` for GJR, where drops raise volatility more than rallies).
   Volatility starts from its current level and mean-reverts toward the
-  long-run level. Fits at the stationarity boundary (persistence >= 0.999,
-  which windows with one extreme day can produce) can blow up a few paths, so
-  for those fits only, simulated daily volatility is capped at 5x the fit
-  window's sample volatility. Stationary fits are never capped. The backtest
-  records which fits were non-stationary or did not converge.
+  long-run level. Heavy-tailed fits can blow up a few paths (AMD 2016 reached
+  1e20 x S0), so for every fit the simulated variance is capped at 25 x
+  max(sample variance, the conditional variance at the origin): post-crash
+  volatility is kept in full on day one, and only runaway paths are stopped.
+  The backtest records non-stationary and non-converged fits and how often the
+  cap binds.
 - **fhs**: filtered historical simulation: GARCH(1,1)-t volatility (same fit,
   options and cap rule as `garch`) with shocks resampled from the window's
   standardized residuals, so their empirical skew and tails are kept.
@@ -86,7 +87,7 @@ Reported per horizon and model:
 | kupiec_p | Kupiec test that the VaR rate is 5% | p-value (see below) |
 | pit_mean, pit_sd | moments of the PIT values; sd above target = bands too narrow | 0.50, 0.289 |
 | ks_p | KS test that PIT values are uniform | p-value (see below) |
-| CRPS | mean CRPS of S_T / S0, the overall score | lower is better |
+| CRPS, CRPSmed | mean and median CRPS of log(S_T / S0), the overall score | lower is better |
 
 A small p-value is evidence of miscalibration; p > 0.05 is only a failure to
 reject, not evidence of calibration. With a 60-day horizon there are only about
@@ -96,7 +97,7 @@ coverage and PIT columns as effect sizes alongside them.
 
 Overlapping forecasts are correlated, so the tests (kupiec_p, ks_p) use only
 origins at least one horizon apart (`n_ind`). For GARCH, the share of
-non-stationary (volatility-capped) and non-converged fits is printed and
+non-stationary and non-converged fits and how often the variance cap bound are printed and
 recorded per origin. Outputs: records and summary
 CSVs, a PIT histogram grid and a calibration curve in `outputs/`.
 
