@@ -9,6 +9,18 @@ walk-forward backtest on 25 years of NVDA, AMD and SMH (a semiconductor ETF). Ea
 with proper scoring rules and calibration tests, and compared against what the options market
 prices.
 
+## Key findings
+
+- **5 days:** `garch_earn` (GARCH-t plus a jump on scheduled earnings days) has the best CRPS,
+  about 1.6% better than GBM with zero drift. The gain is significant (Diebold-Mariano test with
+  Newey-West errors) on NVDA, AMD and SMH.
+- **20 and 60 days:** at 20 days, GARCH-type models are about 0.6% better, significant on SMH
+  only. At 60 days there are too few independent periods (102–187) to rank the models, and all
+  models' bands are slightly too narrow.
+- **Earnings weeks:** plain GARCH-t's 90% band covered only 0.67 (NVDA) / 0.65 (AMD) of outcomes.
+  `garch_earn` brings this to 0.90 / 0.85, but AMD's 95% VaR is still breached 10.2% of the time
+  (target 5%).
+
 ![NVDA 60-day forecast fan chart](docs/img/forecast_fan.png)
 
 *Default model (GARCH(1,1) with Student-t shocks, zero drift): the median, 25–75% and 5–95% bands
@@ -159,6 +171,10 @@ the 2026-11-27 closing quotes, not a backtest.
 - **Earnings data** come from Yahoo (about 100 reports back to 2002, kept in an editable CSV). The
   jump size is estimated from only about 8 past reports per window. AMD's earnings-week VaR is still
   breached twice as often as it should be.
+- **`garch_earn` is partly in-sample.** It was designed after the earnings-week failure showed up
+  in this same backtest data, so part of its improvement is fitted to the data it is scored on.
+- **`garch_earn` assumes earnings dates are known in advance.** That holds for scheduled reports,
+  but not for unscheduled news.
 - Also: daily closes only, yfinance data quality, and no trading costs or strategy. This measures
   forecast quality, not profit.
 
