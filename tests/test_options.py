@@ -87,3 +87,29 @@ def test_forward_variance_event_move_with_sloping_term_structure():
     iv = np.sqrt(w / T)
     assert metrics.event_move_forward_variance(T, iv, 3) == pytest.approx(0.06, rel=0.05)
     assert np.isnan(metrics.event_move_forward_variance(T, np.sqrt(np.cumsum(fwd * 0.1) / T), 3))  # no bump
+
+
+def test_charts_command_end_to_end(tmp_path, fake_download, monkeypatch, capsys):
+    prices = data.load_prices("NVDA", cache_dir=tmp_path / "data")
+    last, S = prices.index[-1], float(prices.iloc[-1])
+    quoted = (last + pd.Timedelta(hours=20)).tz_localize(data.MARKET_TZ)
+    exps = [last + pd.Timedelta(days=d) for d in (7, 28, 84)]
+    T = [((e + pd.Timedelta(hours=16)).tz_localize(data.MARKET_TZ) - quoted).total_seconds() / (365 * 86400)
+         for e in exps]
+    chain = make_chain(S, list(zip(exps, T)), [0.5, 0.5, 0.5], np.round(np.linspace(0.7 * S, 1.3 * S, 41), 2))
+    monkeypatch.setattr(data, "download_option_chains", lambda t: (chain, S, quoted))
+    days = prices.index
+    monkeypatch.setattr(data, "_download_earnings", lambda t: pd.DataFrame(
+        {"date": days[20::63].strftime("%Y-%m-%d"), "time": "16:05"}))
+    common = ["--cache-dir", str(tmp_path / "data")]
+    cli.run_study(cli.build_parser().parse_args(
+        ["study", "--tickers", "NVDA", "--model", "gbm", "garch", "garch_earn", "--drift", "zero",
+         "--windows", "300", "--horizon", "5", "20", "60", "--step", "20", "--paths", "100", "--workers", "1",
+         "--outdir", str(tmp_path / "study"), *common]))
+    cli.run_iv(cli.build_parser().parse_args(["iv", "--paths", "500", "--outdir", str(tmp_path / "iv"), *common]))
+    files = cli.run_charts(cli.build_parser().parse_args(
+        ["charts", "--window", "300", "--paths", "500", "--study-dir", str(tmp_path / "study"),
+         "--iv-dir", str(tmp_path / "iv"), "--outdir", str(tmp_path / "img"), *common]))
+    assert sorted(f.name for f in files) == ["calibration.png", "crps_vs_gbm.png", "earnings_coverage.png",
+                                             "forecast_fan.png", "iv_vs_garch.png"]
+    assert all(f.stat().st_size > 5000 for f in files)

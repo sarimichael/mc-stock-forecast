@@ -195,3 +195,101 @@ def calibration_curve(records: pd.DataFrame, out_path: str | Path, title: str) -
     fig.savefig(out_path)
     plt.close(fig)
     return out_path
+
+
+# --- report charts (README) ------------------------------------------------------
+# Categorical slots 1-3 only (blue, orange, aqua): validated all-pairs for CVD; orange
+# and aqua sit below 3:1 contrast on white, so every chart that uses them carries
+# visible value or direct labels.
+
+
+def _finish(fig, out_path) -> Path:
+    out_path = Path(out_path)
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, facecolor="white")
+    plt.close(fig)
+    return out_path
+
+
+def crps_skill_chart(ranking: pd.DataFrame, out_path: str | Path, title: str, baseline: str) -> Path:
+    """Dot plot of mean CRPS change vs ``baseline`` per model, one panel per horizon (one series)."""
+    horizons = sorted(ranking["horizon"].unique())
+    fig, axes = plt.subplots(1, len(horizons), figsize=(3.6 * len(horizons), 4.2), dpi=150, sharey=True)
+    axes = np.atleast_1d(axes)
+    order = (ranking[ranking["horizon"] == horizons[0]].sort_values("mean_diff_pct", ascending=False)["model"]
+             .tolist())
+    y = np.arange(len(order))
+    for ax, h in zip(axes, horizons):
+        _style(ax)
+        ax.grid(axis="y", visible=False)
+        ax.grid(axis="x", color=GRID, linewidth=0.8)
+        g = ranking[ranking["horizon"] == h].set_index("model").reindex(order)
+        ax.axvline(0, color=TEXT_2, linewidth=1)
+        ax.hlines(y, 0, g["mean_diff_pct"], color=GRID, linewidth=2, zorder=1)
+        ax.scatter(g["mean_diff_pct"], y, s=36, color=BLUE, edgecolor="white", linewidth=1.5, zorder=3)
+        for yi, v in zip(y, g["mean_diff_pct"]):
+            ax.annotate(f"{v:+.1f}%", (v, yi), xytext=(6 if v >= 0 else -6, 0), textcoords="offset points",
+                        ha="left" if v >= 0 else "right", va="center", fontsize=7, color=TEXT_2)
+        lim = max(0.5, float(np.nanmax(np.abs(ranking["mean_diff_pct"])))) * 1.45
+        ax.set_xlim(-lim, lim)
+        ax.set_title(f"{h}-day horizon", fontsize=9, color=TEXT)
+        ax.set_xlabel(f"CRPS vs {baseline} (%; left = better)", fontsize=8, color=TEXT_2)
+    axes[0].set_yticks(y, order)
+    fig.suptitle(title, x=0.01, ha="left", fontsize=11, color=TEXT)
+    return _finish(fig, out_path)
+
+
+def earnings_coverage_chart(split: pd.DataFrame, models: list[str], labels: list[str], out_path: str | Path,
+                            title: str, target: float = 0.90) -> Path:
+    """90% band coverage with vs without an earnings day in the window, per ticker; one panel per horizon."""
+    horizons = sorted(split["horizon"].unique())
+    tickers = list(dict.fromkeys(split["ticker"]))
+    groups = [(t, e) for t in tickers for e in (True, False)]
+    fig, axes = plt.subplots(1, len(horizons), figsize=(4.4 * len(horizons), 4.0), dpi=150, sharey=True)
+    axes = np.atleast_1d(axes)
+    width = 0.8 / len(models)
+    colors = [BLUE, ORANGE, SERIES[2]][:len(models)]
+    for ax, h in zip(axes, horizons):
+        _style(ax)
+        x = np.arange(len(groups))
+        for k, (m, lab, c) in enumerate(zip(models, labels, colors)):
+            vals = []
+            for t, e in groups:
+                row = split[(split["ticker"] == t) & (split["horizon"] == h) & (split["model"] == m)
+                            & (split["earnings"] == e)]
+                vals.append(float(row["cov90"].iloc[0]) if len(row) else np.nan)
+            pos = x - 0.4 + width * (k + 0.5)
+            ax.bar(pos, vals, width=width - 0.03, color=c, label=lab, zorder=2)
+            for px, v in zip(pos, vals):
+                ax.annotate(f"{v:.2f}", (px, v), xytext=(0, 2), textcoords="offset points", ha="center",
+                            fontsize=7, color=TEXT)
+        ax.axhline(target, color=TEXT, linestyle="--", linewidth=1, zorder=3)
+        ax.annotate(f"target {target:.2f}", (len(groups) - 0.5, target), xytext=(0, 3), textcoords="offset points",
+                    ha="right", fontsize=7, color=TEXT_2)
+        ax.set_xticks(x, [f"{t}\n{'earnings' if e else 'no earnings'}" for t, e in groups], fontsize=8)
+        ax.set_ylim(0.5, 1.0)
+        ax.set_title(f"{h}-day windows", fontsize=9, color=TEXT)
+    axes[0].set_ylabel("Share of outcomes inside the 90% band", fontsize=8, color=TEXT_2)
+    axes[0].legend(loc="lower left", frameon=False, fontsize=8, labelcolor=TEXT)
+    fig.suptitle(title, x=0.01, ha="left", fontsize=11, color=TEXT)
+    return _finish(fig, out_path)
+
+
+def vol_term_chart(h_iv, sd_iv, h_model, sd_model, out_path: str | Path, title: str,
+                   model_label: str = "GARCH-t forecast") -> Path:
+    """Standard deviation of log(S_T/S0) to each horizon: options (ATM IV) vs model."""
+    fig, ax = plt.subplots(figsize=(8, 4.6), dpi=150)
+    _style(ax)
+    ax.plot(h_model, sd_model, color=ORANGE, linewidth=2, label=model_label, zorder=2)
+    ax.plot(h_iv, sd_iv, color=BLUE, linewidth=2, marker="o", markersize=5, markeredgecolor="white",
+            label="Options (ATM implied vol)", zorder=3)
+    for xs, ys, lab, dy in ((h_model, sd_model, model_label, 6), (h_iv, sd_iv, "options (ATM IV)", -12)):
+        ax.annotate(lab, (xs[-1], ys[-1]), xytext=(4, dy), textcoords="offset points", fontsize=8, color=TEXT)
+    ax.set_xlabel("Trading days to expiry", color=TEXT_2, fontsize=9)
+    ax.set_ylabel("sd of log(S_T / S0)", color=TEXT_2, fontsize=9)
+    ax.set_xlim(0, max(max(h_iv), max(h_model)) * 1.18)
+    ax.set_ylim(0, None)
+    ax.legend(loc="upper left", frameon=False, fontsize=8, labelcolor=TEXT)
+    ax.set_title(title, loc="left", fontsize=11, color=TEXT)
+    return _finish(fig, out_path)

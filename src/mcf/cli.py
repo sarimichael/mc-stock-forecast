@@ -93,6 +93,17 @@ def build_parser() -> argparse.ArgumentParser:
     iv.add_argument("--cache-dir", default=str(data.DEFAULT_CACHE_DIR))
     iv.add_argument("--outdir", default="outputs/iv")
     _add_garch_options(iv)
+
+    ch = sub.add_parser("charts", help="README charts from mcf study / mcf iv outputs into docs/img/")
+    ch.add_argument("--ticker", default=DEFAULT_TICKER)
+    ch.add_argument("--study-dir", default="outputs/study")
+    ch.add_argument("--iv-dir", default="outputs/iv")
+    ch.add_argument("--window", type=int, default=data.DEFAULT_WINDOW)
+    ch.add_argument("--paths", type=int, default=20_000)
+    ch.add_argument("--seed", type=int, default=42)
+    ch.add_argument("--cache-dir", default=str(data.DEFAULT_CACHE_DIR))
+    ch.add_argument("--outdir", default="docs/img")
+    _add_garch_options(ch)
     return parser
 
 
@@ -612,6 +623,58 @@ def run_iv(args: argparse.Namespace) -> dict:
     return {"table": table, "event": event, "term": exp, "garch": garch, "garch_earn": earn}
 
 
+def run_charts(args: argparse.Namespace) -> list[Path]:
+    """Regenerate the README charts (PNG) from saved study and implied-vol outputs."""
+    ticker = args.ticker.upper()
+    out, sd, ivd = Path(args.outdir), Path(args.study_dir), Path(args.iv_dir)
+    files = []
+    prices = data.load_prices(ticker, cache_dir=args.cache_dir)
+    rets = data.log_returns(prices, window=args.window)
+    S0 = float(prices.iloc[-1])
+    args.risk_free = getattr(args, "risk_free", 0.04)
+    garch = _factory("garch", "zero", args)().fit(rets)
+    H = 60
+    paths = garch.simulate(S0, H, args.paths, np.random.default_rng(args.seed))
+    files.append(plots.fan_chart(metrics.percentile_bands(paths), out / "forecast_fan.png",
+                                 f"{ticker} 60-day forecast from {prices.index[-1]:%Y-%m-%d}: GARCH(1,1)-t, zero drift",
+                                 history=prices.iloc[-120:], paths=paths, marks=[5, 20, 60]))
+
+    main = pd.read_csv(sd / "main_summary.csv")
+    zero = main[main["model"].str.endswith("-zero")].copy()
+    base = zero[zero["model"] == "gbm-zero"].set_index(["ticker", "horizon"])["crps"]
+    zero["rel"] = [100 * (c / base[(t, h)] - 1) for t, h, c in zip(zero["ticker"], zero["horizon"], zero["crps"])]
+    rank = zero.groupby(["horizon", "model"])["rel"].mean().rename("mean_diff_pct").reset_index()
+    rank["model"] = rank["model"].str.replace("-zero", "", regex=False)
+    files.append(plots.crps_skill_chart(rank, out / "crps_vs_gbm.png",
+                                        "Mean CRPS vs GBM (zero drift, NVDA / AMD / SMH average)", "GBM"))
+
+    split = pd.read_csv(sd / "earnings_split.csv")
+    split = split[split["horizon"].isin([5, 20])]
+    files.append(plots.earnings_coverage_chart(
+        split, ["garch-zero", "garch_earn-zero"], ["GARCH-t", "GARCH-t + earnings jump"],
+        out / "earnings_coverage.png", "90% band coverage with and without an earnings day in the window"))
+
+    rec = pd.read_csv(sd / f"{ticker}_w{args.window}_records.csv.gz")
+    keep = ["gbm-zero", "garch-zero", "garch_earn-zero"]
+    rec = rec[rec["model"].isin(keep)]
+    rec = rec.assign(model=pd.Categorical(rec["model"], keep)).sort_values("model")
+    rec["model"] = rec["model"].astype(str)
+    files.append(plots.calibration_curve(rec, out / "calibration.png",
+                                         f"{ticker} interval calibration (window {args.window}, all origins)"))
+
+    term = pd.read_csv(ivd / f"{ticker}_iv_term_structure.csv")
+    term = term[term["h"] <= 130]
+    Hm = int(term["h"].max())
+    p2 = garch.simulate(S0, Hm, args.paths, np.random.default_rng(args.seed))
+    sd_model = np.log(p2[:, 1:] / S0).std(axis=0)
+    files.append(plots.vol_term_chart(term["h"].to_numpy(), term["iv_sd"].to_numpy(), np.arange(1, Hm + 1),
+                                      sd_model, out / "iv_vs_garch.png",
+                                      f"{ticker}: options vs GARCH-t, sd of the log return to each horizon"))
+    for f in files:
+        print(f"saved {f}")
+    return files
+
+
 def run_forecast(args: argparse.Namespace) -> dict:
     ticker = args.ticker.upper()
     horizons = sorted(set(args.horizon))
@@ -698,6 +761,8 @@ def main(argv: list[str] | None = None) -> int:
         run_study(args)
     elif args.command == "iv":
         run_iv(args)
+    elif args.command == "charts":
+        run_charts(args)
     return 0
 
 

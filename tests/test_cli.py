@@ -259,3 +259,18 @@ def test_garch_earn_without_earnings_data_warns(tmp_path, fake_download, monkeyp
     with pytest.warns(UserWarning, match="without earnings jumps"):
         res = run(tmp_path, "--no-plots", "--model", "garch_earn", "--ticker", "SMH", "--horizon", "5")
     assert res["model"].n_events_ == 0
+
+
+def test_report_charts(tmp_path):
+    from mcf import plots
+
+    rank = pd.DataFrame({"model": ["a", "b", "c"] * 2, "horizon": [5, 5, 5, 20, 20, 20],
+                         "mean_diff_pct": [-1.0, 0.0, 0.5, -0.2, 0.1, 0.3]})
+    split = pd.DataFrame([{"ticker": t, "horizon": h, "model": m, "earnings": e, "cov90": 0.8}
+                          for t in ("NVDA", "AMD") for h in (5, 20) for m in ("g", "ge") for e in (True, False)])
+    files = [plots.crps_skill_chart(rank, tmp_path / "a.png", "t", "a"),
+             plots.earnings_coverage_chart(split, ["g", "ge"], ["GARCH", "GARCH+earn"], tmp_path / "b.png", "t"),
+             plots.vol_term_chart([5, 20, 60], [0.1, 0.2, 0.3], np.arange(1, 61), np.sqrt(np.arange(1, 61)) * 0.04,
+                                  tmp_path / "c.png", "t")]
+    for f in files:
+        assert f.exists() and f.stat().st_size > 5000
